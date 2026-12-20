@@ -175,6 +175,7 @@ void DestroyObject(T *ptr) {
 
 class StandardBufferManager;
 class BufferAllocator;
+struct UmbraBufferAllocatorStats;
 
 //! Owns buffer-allocated memory requested with a huge-page hint.
 class HugeAllocation {
@@ -224,6 +225,8 @@ class BufferAllocator : public Allocator {
 public:
 	//! Allocate with a huge-page hint, retaining the matching release path.
 	DUCKDB_API HugeAllocation AllocateHuge(idx_t size);
+	//! Snapshot of the Umbra backing statistics (include duckdb/storage/umbra_buffer_allocator.hpp for the full type).
+	DUCKDB_API UmbraBufferAllocatorStats GetUmbraStats() const;
 	DUCKDB_API static BufferAllocator &Get(ClientContext &context);
 	DUCKDB_API static BufferAllocator &Get(Context &context);
 	DUCKDB_API static BufferAllocator &Get(DatabaseInstance &db);

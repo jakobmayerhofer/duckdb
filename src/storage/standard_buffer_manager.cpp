@@ -5,6 +5,7 @@
 #include "duckdb/common/enums/storage_block_prefetch.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/query_profiler.hpp"
 #include "duckdb/storage/buffer/buffer_pool.hpp"
@@ -15,6 +16,7 @@
 #include "duckdb/main/settings.hpp"
 #include "duckdb/parallel/callback_async_task.hpp"
 #include "duckdb/storage/metadata/metadata_manager.hpp"
+#include "duckdb/storage/umbra_buffer_allocator.hpp"
 
 namespace duckdb {
 
@@ -37,15 +39,34 @@ static void WriteGarbageIntoBuffer(BlockHandle &block) {
 
 struct BufferAllocatorData : PrivateAllocatorData {
 	explicit BufferAllocatorData(StandardBufferManager &manager) : manager(manager) {
+		auto &options = DBConfig::GetConfig(manager.GetDatabase()).options;
+		if (!options.enable_umbra_buffer_allocator) {
+			return;
+		}
+		idx_t arena_memory = options.umbra_buffer_allocator_memory;
+		if (arena_memory == 0) {
+			const idx_t available = DBConfig::GetSystemAvailableMemory();
+			if (available != DConstants::INVALID_INDEX && available != 0) {
+				arena_memory = (available / 5) * 2;
+			}
+		}
+		idx_t page_size = options.umbra_buffer_allocator_page_size;
+		if (page_size == 0) {
+			page_size = 64 * 1024;
+		}
+		umbra = make_uniq<UmbraBufferAllocatorBacking>(arena_memory, options.umbra_buffer_allocator_fallback, page_size);
 	}
 
 	StandardBufferManager &manager;
+	unique_ptr<UmbraBufferAllocatorBacking> umbra;
 
 	TempBufferPoolReservation Reserve(idx_t size);
 	void Release(idx_t size);
+	void *AllocateBacking(idx_t size, bool huge);
 	data_ptr_t Allocate(idx_t size);
 	void Free(data_ptr_t pointer, idx_t size);
 	data_ptr_t Reallocate(data_ptr_t pointer, idx_t old_size, idx_t size);
+	UmbraBufferAllocatorStats GetUmbraStats() const;
 };
 
 unique_ptr<FileBuffer> StandardBufferManager::ConstructManagedBuffer(idx_t size, idx_t block_header_size,
@@ -829,22 +850,84 @@ void BufferAllocatorData::Release(idx_t size) {
 	r.Resize(0);
 }
 
+void *BufferAllocatorData::AllocateBacking(idx_t size, bool huge) {
+	auto &block_allocator = BlockAllocator::Get(manager.db);
+	if (!umbra) {
+		return huge ? block_allocator.AllocateHugeData(size) : block_allocator.AllocateData(size);
+	}
+	UmbraFallbackReason reason = UmbraFallbackReason::NONE;
+	if (auto pointer = umbra->TryAllocateArena(size, reason)) {
+		return pointer;
+	}
+	if (!umbra->IsFallbackEnabled()) {
+		umbra->RecordFallbackDisabledFailure();
+		return nullptr;
+	}
+	auto pointer = huge ? block_allocator.AllocateHugeData(size) : block_allocator.AllocateData(size);
+	if (pointer) {
+		umbra->RecordFallback(size, reason);
+	}
+	return pointer;
+}
+
 data_ptr_t BufferAllocatorData::Allocate(idx_t size) {
 	auto reservation = Reserve(size);
-	auto pointer = BlockAllocator::Get(manager.db).AllocateData(size);
+	auto pointer = static_cast<data_ptr_t>(AllocateBacking(size, false));
 	// Commit the reservation only after backing allocation succeeds.
+	if (!pointer) {
+		return nullptr;
+	}
 	reservation.size = 0;
 	return pointer;
 }
 
 void BufferAllocatorData::Free(data_ptr_t pointer, idx_t size) {
 	Release(size);
+	if (!umbra) {
+		BlockAllocator::Get(manager.db).FreeData(pointer, size);
+		return;
+	}
+	if (umbra->IsInArena(pointer)) {
+		umbra->FreeArena(pointer, size);
+		return;
+	}
+	if (!umbra->IsFallbackEnabled()) {
+		D_ASSERT(false);
+		return;
+	}
 	BlockAllocator::Get(manager.db).FreeData(pointer, size);
 }
 
 data_ptr_t BufferAllocatorData::Reallocate(data_ptr_t pointer, idx_t old_size, idx_t size) {
 	if (old_size == size) {
 		return pointer;
+	}
+	if (umbra && umbra->IsInArena(pointer)) {
+		// Arena pointers do not support in-place resizing: allocate-copy-free. The provisional growth
+		// reservation is released on failure while the old allocation remains intact.
+		TempBufferPoolReservation growth(MemoryTag::ALLOCATOR, manager.GetBufferPool(),
+		                                 size > old_size ? size - old_size : 0);
+		auto result = static_cast<data_ptr_t>(AllocateBacking(size, false));
+		if (!result) {
+			return nullptr;
+		}
+		const idx_t copied = MinValue(old_size, size);
+		memcpy(result, pointer, copied);
+		umbra->FreeArena(pointer, old_size);
+		umbra->RecordReallocation(copied);
+		if (size < old_size) {
+			// Release logical shrinkage only after the old block has been freed.
+			Release(old_size - size);
+		}
+		growth.size = 0;
+		return result;
+	}
+	if (umbra && !umbra->IsFallbackEnabled()) {
+		D_ASSERT(false);
+		return nullptr;
+	}
+	if (umbra) {
+		umbra->RecordFallbackReallocation();
 	}
 	// Keep logical growth charged while BlockAllocator decides whether optional rounding fits. This does not
 	// impose admission on the required bytes, and failure releases only this provisional growth.
@@ -857,6 +940,13 @@ data_ptr_t BufferAllocatorData::Reallocate(data_ptr_t pointer, idx_t old_size, i
 	}
 	growth.size = 0;
 	return result;
+}
+
+UmbraBufferAllocatorStats BufferAllocatorData::GetUmbraStats() const {
+	if (!umbra) {
+		return UmbraBufferAllocatorStats();
+	}
+	return umbra->GetStats();
 }
 
 BufferAllocator::BufferAllocator(StandardBufferManager &manager)
@@ -874,7 +964,11 @@ HugeAllocation BufferAllocator::AllocateHuge(idx_t size) {
 	D_ASSERT(size > 0);
 	auto &data = GetPrivateData()->Cast<BufferAllocatorData>();
 	auto reservation = data.Reserve(size);
-	auto pointer = BlockAllocator::Get(data.manager.GetDatabase()).AllocateHugeData(size);
+	auto pointer = static_cast<data_ptr_t>(data.AllocateBacking(size, true));
+	if (!pointer) {
+		throw OutOfMemoryException("Failed to allocate block of %llu bytes (bad allocation)",
+		                           static_cast<unsigned long long>(size));
+	}
 	reservation.size = 0;
 	return HugeAllocation(*this, pointer, size);
 }
@@ -884,7 +978,15 @@ optional_idx HugeAllocation::GetAllocationShard() const {
 		return optional_idx();
 	}
 	const auto &data = allocator.get_mutable()->GetPrivateData()->Cast<BufferAllocatorData>();
+	if (data.umbra && data.umbra->IsInArena(pointer)) {
+		return optional_idx();
+	}
 	return BlockAllocator::Get(data.manager.GetDatabase()).GetAllocationShard(pointer, allocated_size);
+}
+
+UmbraBufferAllocatorStats BufferAllocator::GetUmbraStats() const {
+	const auto &data = const_cast<BufferAllocator *>(this)->GetPrivateData()->Cast<BufferAllocatorData>();
+	return data.GetUmbraStats();
 }
 
 HugeAllocation::HugeAllocation() : allocator(nullptr), pointer(nullptr), allocated_size(0) {

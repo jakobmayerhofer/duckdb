@@ -1144,6 +1144,7 @@ message(
 )
 
 include_directories(src/include)
+include_directories(third_party/umbra_allocator/include)
 if(NOT EXTENSION_CONFIG_BUILD)
   include_directories(third_party/fsst)
   include_directories(third_party/fmt/include)

@@ -59,6 +59,16 @@ add_subdirectory(parallel)
 add_subdirectory(storage)
 add_subdirectory(transaction)
 
+add_library(
+  duckdb_umbra_allocator
+  OBJECT
+  ${PROJECT_SOURCE_DIR}/third_party/umbra_allocator/src/fibonacci.cpp
+  ${PROJECT_SOURCE_DIR}/third_party/umbra_allocator/src/memory_source.cpp
+  ${PROJECT_SOURCE_DIR}/third_party/umbra_allocator/src/memory_buffer.cpp
+  ${PROJECT_SOURCE_DIR}/third_party/umbra_allocator/src/sharded_memory_buffer.cpp
+  ${PROJECT_SOURCE_DIR}/third_party/umbra_allocator/src/memory_region.cpp)
+list(APPEND ALL_OBJECT_FILES $<TARGET_OBJECTS:duckdb_umbra_allocator>)
+
 set(DUCKDB_LINK_LIBS
     duckdb_fsst
     duckdb_fmt

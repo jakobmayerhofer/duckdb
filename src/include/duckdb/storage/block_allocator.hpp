@@ -28,6 +28,7 @@ class DatabaseInstance;
 class TaskScheduler;
 struct ProducerToken;
 struct BlockAllocatorLifetimeState;
+struct BufferAllocatorData;
 class BlockAllocator;
 class BlockAllocatorThreadLocalState;
 
@@ -74,6 +75,7 @@ private:
 
 class BlockAllocator {
 	friend class BlockAllocatorThreadLocalState;
+	friend struct BufferAllocatorData;
 	friend class BlockAllocatorFlushTask;
 	friend class BlockAllocatorTestHelper;
 	friend class BufferAllocator;

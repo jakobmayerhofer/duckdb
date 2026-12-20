@@ -940,7 +940,11 @@ optional_idx DBConfig::ParseMemoryLimitSlurm(const string &arg) {
 // Right now we only really care about access mode when comparing DBConfigs
 bool DBConfigOptions::operator==(const DBConfigOptions &other) const {
 	return other.access_mode == access_mode && other.user_options == user_options &&
-	       other.configuration_env == configuration_env;
+	       other.configuration_env == configuration_env &&
+	       other.enable_umbra_buffer_allocator == enable_umbra_buffer_allocator &&
+	       other.umbra_buffer_allocator_memory == umbra_buffer_allocator_memory &&
+	       other.umbra_buffer_allocator_fallback == umbra_buffer_allocator_fallback &&
+	       other.umbra_buffer_allocator_page_size == umbra_buffer_allocator_page_size;
 }
 
 bool DBConfig::operator==(const DBConfig &other) {

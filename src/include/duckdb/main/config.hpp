@@ -105,6 +105,14 @@ struct DBConfigOptions {
 #else
 	bool enable_block_allocator = true;
 #endif
+	//! Enable the Umbra MemoryBuffer (Fibonacci allocator) + MemoryRegion backing for BufferAllocator (opt-in)
+	bool enable_umbra_buffer_allocator = false;
+	//! Arena size in bytes for the Umbra backing (0 = 40% of system available memory)
+	idx_t umbra_buffer_allocator_memory = 0;
+	//! Whether requests the Umbra arena cannot serve fall back to BlockAllocator
+	bool umbra_buffer_allocator_fallback = true;
+	//! Base page size in bytes for the Umbra Fibonacci allocator
+	idx_t umbra_buffer_allocator_page_size = 64 * 1024;
 	//! The maximum size of the 'temp_directory' folder when set (in bytes). Default: 90% of available disk space.
 	idx_t maximum_swap_space = DConstants::INVALID_INDEX;
 	//! HTTP client limit derived from thread counts unless configured

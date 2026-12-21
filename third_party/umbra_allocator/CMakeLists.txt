@@ -16,7 +16,6 @@ add_library(
   src/fibonacci.cpp
   src/memory_source.cpp
   src/memory_buffer.cpp
-  src/sharded_memory_buffer.cpp
   src/memory_region.cpp)
 target_include_directories(
   umbra_allocator PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
@@ -32,7 +31,6 @@ add_executable(
   tests/test_main.cpp
   tests/test_fibonacci.cpp
   tests/test_memory_buffer.cpp
-  tests/test_sharded_memory_buffer.cpp
   tests/test_memory_region.cpp)
 target_link_libraries(umbra_allocator_tests PRIVATE umbra_allocator
                                                    Threads::Threads)

@@ -5,7 +5,6 @@
 
 void run_fibonacci_tests();
 void run_memory_buffer_tests();
-void run_sharded_memory_buffer_tests();
 void run_memory_region_tests();
 
 int main(int argc, char **argv) {
@@ -28,10 +27,6 @@ int main(int argc, char **argv) {
 	if (selected("memory_buffer")) {
 		std::printf("== memory_buffer ==\n");
 		run_memory_buffer_tests();
-	}
-	if (selected("sharded_memory_buffer")) {
-		std::printf("== sharded_memory_buffer ==\n");
-		run_sharded_memory_buffer_tests();
 	}
 	if (selected("memory_region")) {
 		std::printf("== memory_region ==\n");

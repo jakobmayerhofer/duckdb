@@ -22,6 +22,9 @@ class BlockManager;
 class BufferPool;
 class TemporaryMemoryManager;
 class DatabaseInstance;
+class UmbraBufferAllocatorBacking;
+class TempBufferPoolReservation;
+struct UmbraBufferAllocatorStats;
 class TemporaryDirectoryHandle;
 struct EvictionQueue;
 
@@ -115,7 +118,15 @@ public:
 	bool HasTemporaryDirectory() const final;
 	bool HasFilesInTemporaryDirectory() const final;
 
+	//! Shared database-wide Umbra query memory backing (nullptr when disabled).
+	UmbraBufferAllocatorBacking *GetUmbraBacking() const noexcept {
+		return umbra_backing.get();
+	}
+	UmbraBufferAllocatorStats GetUmbraStats() const;
+
 protected:
+	//! Reserve lazy-committed arena pages against the shared buffer pool budget.
+	bool ReserveArenaBudget(idx_t bytes);
 	//! Evicts blocks to fit memory_delta, or throws "<error_prefix> of size <memory_delta> (<used>/<max> used)"
 	TempBufferPoolReservation EvictBlocksOrThrow(Context &context, MemoryTag tag, idx_t memory_delta,
 	                                             unique_ptr<FileBuffer> *buffer, const char *error_prefix);
@@ -206,6 +217,10 @@ protected:
 	BufferAllocator buffer_allocator;
 	//! Block manager for temp data
 	unique_ptr<BlockManager> temp_block_manager;
+	//! Shared Umbra query memory backing and lazy arena budget reservation
+	std::mutex umbra_budget_mutex;
+	unique_ptr<TempBufferPoolReservation> umbra_budget_reservation;
+	unique_ptr<UmbraBufferAllocatorBacking> umbra_backing;
 	//! Temporary evicted memory data per tag
 	atomic<CheckedInteger<idx_t, InternalException>> evicted_data_per_tag[MEMORY_TAG_COUNT];
 };

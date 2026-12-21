@@ -3,7 +3,6 @@
 //
 // duckdb/storage/umbra_buffer_allocator.hpp
 //
-//
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -12,46 +11,38 @@
 #include "duckdb/common/unique_ptr.hpp"
 
 #include <cstdint>
+#include <functional>
+
+namespace umbra_allocator {
+class MemorySource;
+}
 
 namespace duckdb {
 
-//! Why an allocation could not be served by the Umbra arena and required fallback.
-enum class UmbraFallbackReason : uint8_t {
-	NONE = 0,
-	//! The request is larger than any block the arena can ever provide
-	REQUEST_TOO_LARGE = 1,
-	//! The arena has no suitably sized free block
-	ARENA_EXHAUSTED = 2,
-	//! The arena could not be initialized
-	ARENA_UNAVAILABLE = 3
-};
+class Allocator;
+class BufferAllocator;
+class Context;
+class StandardBufferManager;
 
-//! Snapshot of the Umbra buffer allocator state and counters.
-//! request_histogram is indexed by bit width (1..64), so bucket b counts requests in
-//! [2^(b-1), 2^b - 1].
+//! Snapshot of the Umbra query memory state and counters.
 struct UmbraBufferAllocatorStats {
 	bool enabled = false;
-	bool fallback_enabled = false;
 	bool arena_initialized = false;
 	idx_t configured_arena_memory = 0;
 	idx_t page_size = 0;
 	uint64_t arena_size = 0;
 	uint64_t arena_used_bytes = 0;
 	uint64_t arena_high_water_bytes = 0;
+	uint64_t budget_charged_bytes = 0;
+	uint64_t budget_failures = 0;
 	uint64_t arena_requests = 0;
 	uint64_t arena_requested_bytes = 0;
-	uint64_t arena_allocated_bytes = 0;
 	uint64_t arena_failures = 0;
-	uint64_t fallback_requests = 0;
-	uint64_t fallback_bytes = 0;
-	uint64_t fallback_disabled_failures = 0;
-	uint64_t fallback_reason_too_large = 0;
-	uint64_t fallback_reason_exhausted = 0;
-	uint64_t fallback_reason_unavailable = 0;
 	uint64_t reallocations = 0;
 	uint64_t reallocation_bytes_copied = 0;
-	uint64_t fallback_reallocations = 0;
-	uint64_t request_histogram[65] = {};
+	uint64_t query_regions_created = 0;
+	uint64_t query_regions_retired = 0;
+	uint64_t query_regions_deferred = 0;
 
 	// Flattened MemoryBuffer statistics.
 	uint64_t buffer_allocation_requests = 0;
@@ -65,69 +56,69 @@ struct UmbraBufferAllocatorStats {
 	uint64_t buffer_splits = 0;
 	uint64_t buffer_merges = 0;
 	uint64_t buffer_lock_contentions = 0;
-
-	// Flattened MemoryRegion statistics.
-	uint64_t region_allocation_requests = 0;
-	uint64_t region_allocation_failures = 0;
-	uint64_t region_requested_bytes = 0;
-	uint64_t region_returned_bytes = 0;
-	uint64_t region_deallocation_requests = 0;
-	uint64_t region_deallocated_bytes = 0;
-	uint64_t region_small_allocations = 0;
-	uint64_t region_large_allocations = 0;
-	uint64_t region_local_free_list_hits = 0;
-	uint64_t region_local_range_cache_hits = 0;
-	uint64_t region_slow_path_allocations = 0;
-	uint64_t region_slow_path_deallocations = 0;
-	uint64_t region_refills = 0;
-	uint64_t region_refill_bytes = 0;
-	uint64_t region_refill_failures = 0;
-	uint64_t region_upstream_failures = 0;
-	uint64_t region_chunk_bytes_current = 0;
-	uint64_t region_chunk_bytes_high_water = 0;
 };
 
-//! Owns the lazily initialized MemoryBuffer (Fibonacci allocator) + MemoryRegion backing of a
-//! BufferAllocator and all integration counters. One instance per BufferAllocatorData.
+//! Owns the single database-wide Umbra MemoryBuffer and its lazy page budget accounting.
 class UmbraBufferAllocatorBacking {
 public:
-	UmbraBufferAllocatorBacking(idx_t configured_arena_memory, bool fallback_enabled, idx_t page_size);
+	using ReserveBudgetFunction = std::function<bool(idx_t)>;
+
+	UmbraBufferAllocatorBacking(idx_t configured_arena_memory, ReserveBudgetFunction reserve_budget,
+	                            bool track_stats = true);
 	~UmbraBufferAllocatorBacking();
 
 	UmbraBufferAllocatorBacking(const UmbraBufferAllocatorBacking &) = delete;
 	UmbraBufferAllocatorBacking &operator=(const UmbraBufferAllocatorBacking &) = delete;
 
-	bool IsFallbackEnabled() const noexcept {
-		return fallback_enabled;
-	}
+	//! Lazily creates the MemoryBuffer and budgeted source. Returns false if initialization fails.
+	bool EnsureInitialized() const;
+	//! Returns the shared upstream source (nullptr if initialization failed).
+	umbra_allocator::MemorySource *GetSource();
+	//! Whether the pointer lies in the arena mapping.
+	bool IsInArena(const void *ptr) const noexcept;
+	//! Whether hot-path statistics recording is enabled.
+	bool IsTrackingEnabled() const noexcept;
 
-	//! Tries to serve a request from the arena, lazily initializing it. Returns nullptr on failure
-	//! and sets reason to indicate why fallback (or failure) is needed.
-	void *TryAllocateArena(idx_t size, UmbraFallbackReason &reason);
-	//! Frees an allocation that lies inside the arena.
-	void FreeArena(void *pointer, idx_t size) noexcept;
-	//! Whether pointer lies inside the arena address range.
-	bool IsInArena(const void *pointer) const noexcept;
-
-	//! Records a successful fallback allocation to BlockAllocator.
-	void RecordFallback(idx_t size, UmbraFallbackReason reason) noexcept;
-	//! Records a failed request because fallback is disabled.
-	void RecordFallbackDisabledFailure() noexcept;
-	//! Records a reallocation of an arena pointer (alloc-copy-free).
+	void RecordRequest(idx_t size, bool success) noexcept;
 	void RecordReallocation(idx_t copied_bytes) noexcept;
-	//! Records a reallocation delegated to BlockAllocator::ReallocateData.
-	void RecordFallbackReallocation() noexcept;
+	void RecordRegionCreated() noexcept;
+	void RecordRegionRetired(bool deferred) noexcept;
 
-	//! Snapshot of all statistics.
 	UmbraBufferAllocatorStats GetStats() const;
 
 private:
 	struct Impl;
 	unique_ptr<Impl> impl_;
+};
 
-	idx_t configured_arena_memory;
-	bool fallback_enabled;
-	idx_t configured_page_size;
+//! Query-scoped Umbra memory handle. Owns one MemoryRegion and the handle-bound allocator views
+//! used by the query. Allocations are freed directly through this handle; no ownership lookup is
+//! needed. The lifetime assumption is that all query allocations are freed before the handle is
+//! destroyed.
+class UmbraQueryMemoryHandle {
+public:
+	UmbraQueryMemoryHandle(StandardBufferManager &manager, UmbraBufferAllocatorBacking &backing, Allocator &fallback);
+	~UmbraQueryMemoryHandle();
+
+	UmbraQueryMemoryHandle(const UmbraQueryMemoryHandle &) = delete;
+	UmbraQueryMemoryHandle &operator=(const UmbraQueryMemoryHandle &) = delete;
+
+	//! Allocate from this query's MemoryRegion; throws on exhaustion.
+	void *Allocate(idx_t size);
+	//! Free directly from this query's MemoryRegion.
+	void Free(void *ptr, idx_t size) noexcept;
+	//! Allocate-copy-free through this query's MemoryRegion.
+	void *Reallocate(void *ptr, idx_t old_size, idx_t new_size);
+	//! Fast check whether a pointer belongs to this handle's region or the database arena.
+	bool Owns(const void *ptr) const noexcept;
+
+	Allocator &GetAllocator();
+	BufferAllocator &GetBufferAllocator();
+	UmbraBufferAllocatorStats GetStats() const;
+
+private:
+	struct Impl;
+	unique_ptr<Impl> impl_;
 };
 
 } // namespace duckdb

@@ -17,8 +17,12 @@
 namespace duckdb {
 
 struct ClientConfig;
+class Allocator;
+class BufferAllocator;
 class BufferManager;
 class ClientContext;
+class UmbraBufferAllocatorBacking;
+class UmbraQueryMemoryHandle;
 struct CatalogTransaction;
 class DatabaseInstance;
 class FileSystem;
@@ -106,6 +110,19 @@ public:
 	DUCKDB_API QueryProfiler &GetQueryProfiler() const;
 	DUCKDB_API const shared_ptr<QueryProfiler> &GetQueryProfilerPtr() const;
 
+	//! Query-scoped Umbra memory handle access (nullptr outside an active query).
+	UmbraQueryMemoryHandle *GetActiveUmbraQueryMemory() const noexcept {
+		return active_query_memory;
+	}
+	void SetActiveUmbraQueryMemory(UmbraQueryMemoryHandle *memory) noexcept {
+		active_query_memory = memory;
+	}
+	unique_ptr<UmbraQueryMemoryHandle> CreateUmbraQueryMemory();
+
+	//! Context-bound query allocators (fallback to database allocators when Umbra is disabled or no query is active).
+	Allocator &GetQueryAllocator();
+	BufferAllocator &GetQueryBufferAllocator();
+
 private:
 	DatabaseInstance &db;
 	//! Back reference to the owning client context
@@ -117,6 +134,9 @@ private:
 	unique_ptr<FileSystem> client_file_system;
 	//! The buffer manager wrapper of the services
 	unique_ptr<BufferManager> buffer_manager;
+	//! Umbra database backing and the active query-scoped memory handle
+	UmbraBufferAllocatorBacking *umbra_backing = nullptr;
+	UmbraQueryMemoryHandle *active_query_memory = nullptr;
 };
 
 } // namespace duckdb

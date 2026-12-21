@@ -53,9 +53,10 @@ public:
 
 protected:
 	//! Construct a region with no embedded memory (MovableMemoryRegion).
-	explicit MemoryRegionBase(MemorySource *memorySource);
+	explicit MemoryRegionBase(MemorySource *memorySource, bool trackStats = true);
 	//! Construct a region with an internal free range [internalBegin, internalEnd).
-	MemoryRegionBase(std::byte *internalBegin, std::byte *internalEnd, MemorySource *memorySource);
+	MemoryRegionBase(std::byte *internalBegin, std::byte *internalEnd, MemorySource *memorySource,
+	                 bool trackStats = true);
 	//! Empty region used as the moved-from source of a move construction.
 	MemoryRegionBase() noexcept;
 
@@ -69,10 +70,33 @@ private:
 	std::unique_ptr<Impl> impl_;
 };
 
+//! A memory region with a small embedded buffer (32 KiB) served before asking the source.
+class MemoryRegion : public MemoryRegionBase {
+public:
+	explicit MemoryRegion(MemorySource *memorySource, bool trackStats = true)
+	    : MemoryRegionBase(embedded, embedded + sizeof(embedded), memorySource, trackStats) {
+	}
+	~MemoryRegion() override;
+	MemoryRegion(const MemoryRegion &) = delete;
+	MemoryRegion &operator=(const MemoryRegion &) = delete;
+	//! Release all memory back to the memory source and reset the embedded buffer.
+	void deallocateAll() {
+		MemoryRegionBase::deallocateAll(embedded, embedded + sizeof(embedded));
+	}
+	//! The address range of the embedded buffer.
+	std::pair<const std::byte *, uintptr_t> getEmbeddedRange() const noexcept {
+		return {embedded, sizeof(embedded)};
+	}
+
+private:
+	alignas(16) std::byte embedded[1 << 15];
+};
+
 //! A memory region that can be moved (no inline embedded buffer; all memory comes from source).
 class MovableMemoryRegion final : public MemoryRegionBase {
 public:
-	explicit MovableMemoryRegion(MemorySource *memorySource) : MemoryRegionBase(memorySource) {
+	explicit MovableMemoryRegion(MemorySource *memorySource, bool trackStats = true)
+	    : MemoryRegionBase(memorySource, trackStats) {
 	}
 	MovableMemoryRegion(MovableMemoryRegion &&other) noexcept : MemoryRegionBase() {
 		swapBase(other);

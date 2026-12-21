@@ -28,9 +28,30 @@
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/storage/block_allocator.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
+#include "duckdb/storage/umbra_buffer_allocator.hpp"
 #include "duckdb/transaction/transaction_context.hpp"
 
 namespace duckdb {
+
+UmbraQueryMemoryGuard::UmbraQueryMemoryGuard(Context &context_p) : context(context_p) {
+	memory = context.CreateUmbraQueryMemory();
+	if (memory) {
+		context.SetActiveUmbraQueryMemory(memory.get());
+	}
+}
+
+UmbraQueryMemoryGuard::~UmbraQueryMemoryGuard() {
+	context.SetActiveUmbraQueryMemory(nullptr);
+	memory.reset();
+}
+
+ActiveQueryContext::ActiveQueryContext(PreprocessedStatement statements_p, BlockAllocator &allocator,
+                                       Context &context_p)
+    : umbra_memory(context_p), allocator_activity(allocator), statements(std::move(statements_p.statements)) {
+}
+
+ActiveQueryContext::~ActiveQueryContext() {
+}
 
 void ClientContext::BeginQueryInternal(ClientContextLock &lock, PreprocessedStatement statements,
                                        const QueryParameters &parameters, Retention retention) {
@@ -44,7 +65,7 @@ void ClientContext::BeginQueryInternal(ClientContextLock &lock, PreprocessedStat
 		throw ErrorManager::InvalidatedDatabase(*this, ValidChecker::InvalidatedMessage(db_inst));
 	}
 	auto query = statements.statements[0]->query;
-	active_query = make_uniq<ActiveQueryContext>(std::move(statements), BlockAllocator::Get(db_inst));
+	active_query = make_uniq<ActiveQueryContext>(std::move(statements), BlockAllocator::Get(db_inst), *context);
 	active_query->format = parameters.format;
 	if (retention == Retention::RETAINED_AT_SUBMISSION) {
 		active_query->retention = ResultLifetime::RETAINED;

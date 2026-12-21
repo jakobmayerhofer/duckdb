@@ -1,6 +1,7 @@
 #include "duckdb/main/context.hpp"
 
 #include "duckdb/catalog/catalog_transaction.hpp"
+#include "duckdb/common/allocator.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/logging/log_manager.hpp"
 #include "duckdb/logging/logger.hpp"
@@ -13,6 +14,8 @@
 #include "duckdb/main/query_profiler.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
+#include "duckdb/storage/standard_buffer_manager.hpp"
+#include "duckdb/storage/umbra_buffer_allocator.hpp"
 #include "duckdb/storage/buffer/block_handle.hpp"
 
 namespace duckdb {
@@ -146,7 +149,7 @@ public:
 	}
 
 	BufferAllocator &GetBufferAllocator() override {
-		return Inner().GetBufferAllocator();
+		return context.GetQueryBufferAllocator();
 	}
 	void ReserveMemory(idx_t size) override {
 		return Inner().ReserveMemory(size);
@@ -246,6 +249,11 @@ void Context::InitializeClient(ClientContext &context_p) {
 	client_file_system = make_uniq<ClientFileSystem>(context_p);
 	profiler = make_shared_ptr<QueryProfiler>(context_p);
 	registered_state = make_uniq<RegisteredStateManager>();
+	auto &options = DBConfig::GetConfig(db).options;
+	if (options.enable_umbra_buffer_allocator) {
+		auto &manager = static_cast<StandardBufferManager &>(db.GetBufferManager());
+		umbra_backing = manager.GetUmbraBacking();
+	}
 }
 
 DatabaseInstance &Context::GetDatabase() const {
@@ -379,6 +387,29 @@ const shared_ptr<QueryProfiler> &Context::GetQueryProfilerPtr() const {
 
 Context &DatabaseInstance::GetContext() {
 	return *services;
+}
+
+Allocator &Context::GetQueryAllocator() {
+	if (active_query_memory) {
+		return active_query_memory->GetAllocator();
+	}
+	return Allocator::Get(db);
+}
+
+BufferAllocator &Context::GetQueryBufferAllocator() {
+	if (active_query_memory) {
+		return active_query_memory->GetBufferAllocator();
+	}
+	auto &manager = static_cast<StandardBufferManager &>(db.GetBufferManager());
+	return manager.GetBufferAllocator();
+}
+
+unique_ptr<UmbraQueryMemoryHandle> Context::CreateUmbraQueryMemory() {
+	if (!umbra_backing) {
+		return nullptr;
+	}
+	auto &manager = static_cast<StandardBufferManager &>(db.GetBufferManager());
+	return make_uniq<UmbraQueryMemoryHandle>(manager, *umbra_backing, Allocator::Get(db));
 }
 
 } // namespace duckdb

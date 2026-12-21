@@ -65,7 +65,8 @@ private:
 	reference_map_t<const LogicalOperator, LogicalSubtreeProperties> properties;
 };
 
-PhysicalPlanGenerator::PhysicalPlanGenerator(ClientContext &context) : context(context) {
+PhysicalPlanGenerator::PhysicalPlanGenerator(ClientContext &context, optional_ptr<Allocator> allocator_override_p)
+    : context(context), allocator_override(allocator_override_p) {
 }
 
 PhysicalPlanGenerator::~PhysicalPlanGenerator() {
@@ -105,7 +106,8 @@ PhysicalOperator &PhysicalPlanGenerator::ResolveAndPlan(LogicalOperator &op) {
 
 unique_ptr<PhysicalPlan> PhysicalPlanGenerator::PlanInternal(LogicalOperator &op) {
 	if (!physical_plan) {
-		physical_plan = make_uniq<PhysicalPlan>(Allocator::Get(context));
+		auto &plan_allocator = allocator_override ? *allocator_override : Allocator::Get(context);
+		physical_plan = make_uniq<PhysicalPlan>(plan_allocator);
 	}
 	op.estimated_cardinality = op.EstimateCardinality(context);
 	physical_plan->SetRoot(CreatePlan(op));
@@ -290,7 +292,8 @@ PhysicalOperator &PhysicalPlanGenerator::CreatePlanInternal(LogicalOperator &op)
 
 ArenaAllocator &PhysicalPlanGenerator::ArenaRef() {
 	if (!physical_plan) {
-		physical_plan = make_uniq<PhysicalPlan>(Allocator::Get(context));
+		auto &plan_allocator = allocator_override ? *allocator_override : Allocator::Get(context);
+		physical_plan = make_uniq<PhysicalPlan>(plan_allocator);
 	}
 	return physical_plan->ArenaRef();
 }

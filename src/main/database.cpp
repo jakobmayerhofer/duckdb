@@ -525,7 +525,7 @@ FileSystem &DuckDB::GetFileSystem() {
 }
 
 Allocator &Allocator::Get(ClientContext &context) {
-	return Allocator::Get(*context.db);
+	return context.GetContext().GetQueryAllocator();
 }
 
 Allocator &Allocator::Get(DatabaseInstance &db) {

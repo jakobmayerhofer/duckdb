@@ -20,16 +20,33 @@
 namespace duckdb {
 class BaseQueryResult;
 class QueryResult;
+class Context;
+class UmbraQueryMemoryHandle;
+
+//! Owns the query-scoped Umbra memory handle and clears the context's active handle last, after
+//! query-owned state has been destroyed.
+class UmbraQueryMemoryGuard {
+public:
+	explicit UmbraQueryMemoryGuard(Context &context_p);
+	~UmbraQueryMemoryGuard();
+	UmbraQueryMemoryGuard(const UmbraQueryMemoryGuard &) = delete;
+	UmbraQueryMemoryGuard &operator=(const UmbraQueryMemoryGuard &) = delete;
+
+private:
+	Context &context;
+	unique_ptr<UmbraQueryMemoryHandle> memory;
+};
 
 //! The user statement a connection runs, from its submission until a call ends it. A statement that expands into
 //! several runs them one after another, each with its own executor, as one query
 struct ActiveQueryContext {
 public:
-	ActiveQueryContext(PreprocessedStatement statements_p, BlockAllocator &allocator)
-	    : allocator_activity(allocator), statements(std::move(statements_p.statements)) {
-	}
+	ActiveQueryContext(PreprocessedStatement statements_p, BlockAllocator &allocator, Context &context_p);
+	~ActiveQueryContext();
 
-	//! Declared first so query-owned allocations are released before activity ends.
+	//! Declared first so the Umbra handle is destroyed after all query-owned state.
+	UmbraQueryMemoryGuard umbra_memory;
+	//! Declared before query state so query-owned allocations are released before activity ends.
 	BlockAllocatorQueryActivity allocator_activity;
 	//! The text of the statement that is running
 	string query;

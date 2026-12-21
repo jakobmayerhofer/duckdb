@@ -41,7 +41,11 @@ ColumnDataAllocator::ColumnDataAllocator(Context &context, ColumnDataAllocatorTy
 		}
 		break;
 	case ColumnDataAllocatorType::IN_MEMORY_ALLOCATOR:
-		alloc.allocator = &Allocator::Get(context.GetDatabase());
+		if (auto client_context = context.TryGetClientContext()) {
+			alloc.allocator = &Allocator::Get(*client_context);
+		} else {
+			alloc.allocator = &Allocator::Get(context.GetDatabase());
+		}
 		break;
 	default:
 		throw InternalException("Unrecognized column data allocator type");

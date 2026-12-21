@@ -80,7 +80,7 @@ private:
 //! The physical plan generator generates a physical execution plan from a logical query plan.
 class PhysicalPlanGenerator {
 public:
-	explicit PhysicalPlanGenerator(ClientContext &context);
+	explicit PhysicalPlanGenerator(ClientContext &context, optional_ptr<Allocator> allocator_override_p = nullptr);
 	~PhysicalPlanGenerator();
 
 	LogicalDependencyList dependencies;
@@ -216,6 +216,8 @@ private:
 	class LogicalPlanProperties;
 
 	ClientContext &context;
+	//! Optional allocator override for plans that outlive the query (e.g. prepared-statement plans).
+	optional_ptr<Allocator> allocator_override;
 	unique_ptr<PhysicalPlan> physical_plan;
 	reference_set_t<const PhysicalOperator> non_repeatable_operators;
 	//! Properties of the logical input before conversion consumes its expressions.

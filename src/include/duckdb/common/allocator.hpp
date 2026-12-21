@@ -175,6 +175,7 @@ void DestroyObject(T *ptr) {
 
 class StandardBufferManager;
 class BufferAllocator;
+class UmbraQueryMemoryHandle;
 struct UmbraBufferAllocatorStats;
 
 //! Owns buffer-allocated memory requested with a huge-page hint.
@@ -220,6 +221,7 @@ private:
 //! As such this class should be used primarily for larger allocations.
 class BufferAllocator : public Allocator {
 	friend class StandardBufferManager;
+	friend class Context;
 	friend class HugeAllocation;
 
 public:
@@ -231,6 +233,8 @@ public:
 	DUCKDB_API static BufferAllocator &Get(Context &context);
 	DUCKDB_API static BufferAllocator &Get(DatabaseInstance &db);
 	DUCKDB_API static BufferAllocator &Get(AttachedDatabase &db);
+	//! Handle-bound BufferAllocator view used for query-scoped allocations.
+	BufferAllocator(StandardBufferManager &manager, UmbraQueryMemoryHandle &query_memory);
 
 private:
 	explicit BufferAllocator(StandardBufferManager &manager);

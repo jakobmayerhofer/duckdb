@@ -71,8 +71,6 @@ struct SpareRange {
 	std::byte *end;
 };
 
-constexpr std::size_t largeChunkShardCount = 32;
-
 //! Packed header stored at the end of a large allocation (at ptr + resultSize).
 #if defined(_MSC_VER)
 #pragma pack(push, 1)
@@ -86,23 +84,17 @@ struct
 	uint64_t allocationSizeAndFlags;
 	uint64_t usableSize;
 
-	static constexpr unsigned shardShift = 56;
-	static constexpr uint64_t allocationSizeMask = (uint64_t {1} << shardShift) - 1;
+	static constexpr uint64_t allocationSizeMask = (uint64_t {1} << 63) - 1;
 
-	void setSize(uintptr_t allocationSize, uint64_t usable, bool isPageAligned, unsigned shard) noexcept {
+	void setSize(uintptr_t allocationSize, uint64_t usable, bool isPageAligned) noexcept {
 		assert(usable <= allocationSize - sizeof(LargeMemoryChunk));
 		assert((static_cast<uint64_t>(allocationSize) & ~allocationSizeMask) == 0);
-		assert(shard < largeChunkShardCount);
 		allocationSizeAndFlags = static_cast<uint64_t>(allocationSize) |
-		                         (static_cast<uint64_t>(isPageAligned) << 63) |
-		                         (static_cast<uint64_t>(shard) << shardShift);
+		                         (static_cast<uint64_t>(isPageAligned) << 63);
 		this->usableSize = usable;
 	}
 	uint64_t getAllocationSize() const noexcept {
 		return allocationSizeAndFlags & allocationSizeMask;
-	}
-	unsigned getShard() const noexcept {
-		return static_cast<unsigned>((allocationSizeAndFlags >> shardShift) & (largeChunkShardCount - 1));
 	}
 	bool isPageAligned() const noexcept {
 		return (allocationSizeAndFlags & (uint64_t {1} << 63)) != 0;
@@ -233,16 +225,15 @@ struct ThreadState {
 	FreeList freeList {};
 };
 
-//! Per-thread registry of thread-local states, indexed by region slot id.
-//! Slots are monotonic and never reused, so a dead region's entries are simply
-//! left until the thread exits and are never dereferenced again.
+//! Per-thread registry of thread-local states, indexed by a recyclable region slot id.
+//! Slots are versioned: when a region dies its slot is returned and reused with a new version,
+//! so a thread discards stale entries instead of retaining one state per historical region.
 struct ThreadRegistry {
-	std::vector<ThreadState *> slots;
-	~ThreadRegistry() {
-		for (auto *state : slots) {
-			delete state;
-		}
-	}
+	struct Entry {
+		uint64_t version = 0;
+		std::unique_ptr<ThreadState> state;
+	};
+	std::vector<Entry> slots;
 };
 
 ThreadRegistry &threadRegistry() {
@@ -250,7 +241,20 @@ ThreadRegistry &threadRegistry() {
 	return registry;
 }
 
-std::atomic<uint64_t> nextRegionSlot {0};
+struct SlotAllocator {
+	std::mutex mutex;
+	struct FreeSlot {
+		uint64_t slot;
+		uint64_t version;
+	};
+	std::vector<FreeSlot> freeSlots;
+	uint64_t nextSlot = 0;
+};
+
+SlotAllocator &slotAllocator() {
+	static SlotAllocator allocator;
+	return allocator;
+}
 
 inline uintptr_t rangeSize(const std::byte *begin, const std::byte *end) noexcept {
 	if (!begin || !end || end <= begin) {
@@ -275,8 +279,9 @@ inline MemorySource::AllocationFlags clearFixed(MemorySource::AllocationFlags fl
 //===----------------------------------------------------------------------===//
 
 struct MemoryRegionBase::Impl {
-	//! Thread-local registry slot
+	//! Recyclable thread-local registry slot and its version
 	uint64_t slot;
+	uint64_t slotVersion;
 	//! A generation counter to invalidate caches
 	uint64_t generation;
 
@@ -289,13 +294,9 @@ struct MemoryRegionBase::Impl {
 	alignas(64) std::mutex mutex;
 	//! All memory chunks for small blocks
 	MemoryChunk *memoryChunks;
-	//! Sharded lists of live large blocks (reduces lock contention on the large path)
-	struct LargeChunkShard {
-		alignas(64) std::mutex mutex;
-		LargeMemoryChunk *begin = nullptr;
-		LargeMemoryChunk *end = nullptr;
-	};
-	std::array<LargeChunkShard, largeChunkShardCount> largeChunkShards {};
+	//! Live large blocks, in the same mutex-protected list as Umbra
+	LargeMemoryChunk *largeMemoryChunksBegin = nullptr;
+	LargeMemoryChunk *largeMemoryChunksEnd = nullptr;
 	//! The total size of small blocks (bytes of usable chunk memory)
 	std::atomic<uintptr_t> memoryChunksSize;
 	//! Free ranges that lost against a larger free range when refills raced
@@ -315,6 +316,8 @@ struct MemoryRegionBase::Impl {
 	//! The global free list
 	alignas(64) std::atomic<Entry *> globalFreeList[classCount];
 
+	//! Whether hot-path statistics are enabled
+	bool trackStats;
 	//! Sharded hot-path statistics (relaxed atomics; normally one writer per shard)
 	std::array<StatShard, statShardCount> statShards {};
 	//! Global chunk accounting (updated on refills / resets)
@@ -325,17 +328,42 @@ struct MemoryRegionBase::Impl {
 		return statShards[getThreadShard()];
 	}
 
-	Impl(MemorySource *source, std::byte *internalBegin, std::byte *internalEnd)
-	    : slot(nextRegionSlot.fetch_add(1, std::memory_order_relaxed)), generation(0), freeRangeBegin(internalBegin),
+	void addStat(std::atomic<uint64_t> StatShard::*counter, uint64_t value = 1) noexcept {
+		if (trackStats) {
+			(stats().*counter).fetch_add(value, std::memory_order_relaxed);
+		}
+	}
+
+	Impl(MemorySource *source, std::byte *internalBegin, std::byte *internalEnd, bool trackStats_p)
+	    : slot(0), slotVersion(0), generation(0), freeRangeBegin(internalBegin),
 	      freeRangeEnd(internalEnd), memoryChunks(nullptr),
 	      memoryChunksSize(rangeSize(internalBegin, internalEnd)), spareRanges(nullptr),
-	      memSource(source), incomingBytes(0), refillEpoch(0) {
+	      memSource(source), incomingBytes(0), refillEpoch(0), trackStats(trackStats_p) {
+		auto &allocator = slotAllocator();
+		{
+			std::lock_guard<std::mutex> lock(allocator.mutex);
+			if (!allocator.freeSlots.empty()) {
+				auto freeSlot = allocator.freeSlots.back();
+				allocator.freeSlots.pop_back();
+				slot = freeSlot.slot;
+				slotVersion = freeSlot.version + 1;
+			} else {
+				slot = allocator.nextSlot++;
+				slotVersion = 1;
+			}
+		}
 		for (auto &list : globalFreeList) {
 			list.store(nullptr, std::memory_order_relaxed);
 		}
 		const uint64_t initialBytes = static_cast<uint64_t>(rangeSize(internalBegin, internalEnd));
 		chunkBytesCurrent.store(initialBytes, std::memory_order_relaxed);
 		chunkBytesHighWater.store(initialBytes, std::memory_order_relaxed);
+	}
+
+	~Impl() {
+		auto &allocator = slotAllocator();
+		std::lock_guard<std::mutex> lock(allocator.mutex);
+		allocator.freeSlots.push_back({slot, slotVersion});
 	}
 
 	//===------------------------------------------------------------------===//
@@ -345,13 +373,14 @@ struct MemoryRegionBase::Impl {
 	ThreadState &threadState() {
 		auto &registry = threadRegistry();
 		if (slot >= registry.slots.size()) {
-			registry.slots.resize(static_cast<std::size_t>(slot) + 1, nullptr);
+			registry.slots.resize(static_cast<std::size_t>(slot) + 1);
 		}
-		auto *&entry = registry.slots[static_cast<std::size_t>(slot)];
-		if (!entry) {
-			entry = new ThreadState();
+		auto &entry = registry.slots[static_cast<std::size_t>(slot)];
+		if (!entry.state || entry.version != slotVersion) {
+			entry.state = std::make_unique<ThreadState>();
+			entry.version = slotVersion;
 		}
-		return *entry;
+		return *entry.state;
 	}
 
 	ThreadState *tryThreadState() noexcept {
@@ -359,7 +388,11 @@ struct MemoryRegionBase::Impl {
 		if (slot >= registry.slots.size()) {
 			return nullptr;
 		}
-		return registry.slots[static_cast<std::size_t>(slot)];
+		auto &entry = registry.slots[static_cast<std::size_t>(slot)];
+		if (!entry.state || entry.version != slotVersion) {
+			return nullptr;
+		}
+		return entry.state.get();
 	}
 
 	//===------------------------------------------------------------------===//
@@ -367,6 +400,9 @@ struct MemoryRegionBase::Impl {
 	//===------------------------------------------------------------------===//
 
 	void addChunkBytes(uint64_t bytes) noexcept {
+		if (!trackStats) {
+			return;
+		}
 		const uint64_t current = chunkBytesCurrent.fetch_add(bytes, std::memory_order_relaxed) + bytes;
 		uint64_t previous = chunkBytesHighWater.load(std::memory_order_relaxed);
 		while (current > previous &&
@@ -460,17 +496,16 @@ struct MemoryRegionBase::Impl {
 	// Large allocations
 	//===------------------------------------------------------------------===//
 
-	void registerLargeChunk(LargeMemoryChunk *chunk, unsigned shard) {
-		auto &list = largeChunkShards[shard];
-		std::lock_guard<std::mutex> lock(list.mutex);
-		if (list.end) {
-			list.end->next = chunk;
+	void registerLargeChunk(LargeMemoryChunk *chunk) {
+		std::lock_guard<std::mutex> lock(mutex);
+		if (largeMemoryChunksEnd) {
+			largeMemoryChunksEnd->next = chunk;
 		} else {
-			list.begin = chunk;
+			largeMemoryChunksBegin = chunk;
 		}
-		chunk->previous = list.end;
+		chunk->previous = largeMemoryChunksEnd;
 		chunk->next = nullptr;
-		list.end = chunk;
+		largeMemoryChunksEnd = chunk;
 	}
 
 	std::pair<void *, uintptr_t> allocateLarge(uintptr_t desiredClassSize, uintptr_t desiredSize,
@@ -483,7 +518,7 @@ struct MemoryRegionBase::Impl {
 			return {nullptr, 0};
 		}
 		if (desiredClassSize > std::numeric_limits<uintptr_t>::max() - sizeof(LargeMemoryChunk)) {
-			stats().upstreamFailures.fetch_add(1, std::memory_order_relaxed);
+			addStat(&StatShard::upstreamFailures, 1);
 			return {nullptr, 0};
 		}
 		const uintptr_t requestSize = desiredClassSize + sizeof(LargeMemoryChunk);
@@ -492,7 +527,7 @@ struct MemoryRegionBase::Impl {
 			if (mem && allocatedSize > 0) {
 				global->deallocate(mem, allocatedSize);
 			}
-			stats().upstreamFailures.fetch_add(1, std::memory_order_relaxed);
+			addStat(&StatShard::upstreamFailures, 1);
 			return {nullptr, 0};
 		}
 		const uintptr_t resultSize = hasFlag(flags, MemorySource::AllocationFlags::FixedSize)
@@ -500,16 +535,15 @@ struct MemoryRegionBase::Impl {
 		                                 : (allocatedSize - sizeof(LargeMemoryChunk));
 		if (resultSize < desiredSize || resultSize > allocatedSize - sizeof(LargeMemoryChunk)) {
 			global->deallocate(mem, allocatedSize);
-			stats().upstreamFailures.fetch_add(1, std::memory_order_relaxed);
+			addStat(&StatShard::upstreamFailures, 1);
 			return {nullptr, 0};
 		}
 		auto *chunk = reinterpret_cast<LargeMemoryChunk *>(static_cast<std::byte *>(mem) + resultSize);
-		const unsigned shard = static_cast<unsigned>(getThreadShard() % largeChunkShardCount);
-		chunk->setSize(allocatedSize, resultSize, false, shard);
+		chunk->setSize(allocatedSize, resultSize, false);
 		if (hasFlag(flags, MemorySource::AllocationFlags::InitZero)) {
 			std::memset(mem, 0, resultSize);
 		}
-		registerLargeChunk(chunk, shard);
+		registerLargeChunk(chunk);
 		return {mem, resultSize};
 	}
 
@@ -523,7 +557,7 @@ struct MemoryRegionBase::Impl {
 			return {nullptr, 0};
 		}
 		if (desiredClassSize > std::numeric_limits<uintptr_t>::max() - sizeof(LargeMemoryChunk)) {
-			stats().upstreamFailures.fetch_add(1, std::memory_order_relaxed);
+			addStat(&StatShard::upstreamFailures, 1);
 			return {nullptr, 0};
 		}
 		const uintptr_t requestSize = desiredClassSize + sizeof(LargeMemoryChunk);
@@ -532,23 +566,22 @@ struct MemoryRegionBase::Impl {
 			if (mem && memSize > 0) {
 				global->deallocatePageAligned(mem, memSize);
 			}
-			stats().upstreamFailures.fetch_add(1, std::memory_order_relaxed);
+			addStat(&StatShard::upstreamFailures, 1);
 			return {nullptr, 0};
 		}
 		const uintptr_t resultSize =
 		    hasFlag(flags, MemorySource::AllocationFlags::FixedSize) ? size : (memSize - sizeof(LargeMemoryChunk));
 		if (resultSize < size || resultSize > memSize - sizeof(LargeMemoryChunk)) {
 			global->deallocatePageAligned(mem, memSize);
-			stats().upstreamFailures.fetch_add(1, std::memory_order_relaxed);
+			addStat(&StatShard::upstreamFailures, 1);
 			return {nullptr, 0};
 		}
 		auto *chunk = reinterpret_cast<LargeMemoryChunk *>(static_cast<std::byte *>(mem) + resultSize);
-		const unsigned shard = static_cast<unsigned>(getThreadShard() % largeChunkShardCount);
-		chunk->setSize(memSize, resultSize, true, shard);
+		chunk->setSize(memSize, resultSize, true);
 		if (hasFlag(flags, MemorySource::AllocationFlags::InitZero)) {
 			std::memset(mem, 0, resultSize);
 		}
-		registerLargeChunk(chunk, shard);
+		registerLargeChunk(chunk);
 		return {mem, resultSize};
 	}
 
@@ -559,21 +592,18 @@ struct MemoryRegionBase::Impl {
 		{
 			assert(chunk->getData() == ptr);
 			assert(chunk->getUsableSize() == size);
-			const unsigned shard = chunk->getShard();
-			assert(shard < largeChunkShardCount);
-			auto &list = largeChunkShards[shard];
-			std::lock_guard<std::mutex> lock(list.mutex);
+			std::lock_guard<std::mutex> lock(mutex);
 			allocationSize = chunk->getAllocationSize();
 			pageAligned = chunk->isPageAligned();
 			if (chunk->previous) {
 				chunk->previous->next = chunk->next;
 			} else {
-				list.begin = chunk->next;
+				largeMemoryChunksBegin = chunk->next;
 			}
 			if (chunk->next) {
 				chunk->next->previous = chunk->previous;
 			} else {
-				list.end = chunk->previous;
+				largeMemoryChunksEnd = chunk->previous;
 			}
 		}
 		if (!memSource) {
@@ -599,23 +629,28 @@ struct MemoryRegionBase::Impl {
 		if (!minSize || !desiredSize) {
 			return {nullptr, 0};
 		}
-		auto &s = stats();
-		s.allocationRequests.fetch_add(1, std::memory_order_relaxed);
+		if (trackStats) {
+			auto &s = stats();
+			s.allocationRequests.fetch_add(1, std::memory_order_relaxed);
+		}
 		if (minSize > desiredSize) {
-			s.allocationFailures.fetch_add(1, std::memory_order_relaxed);
+			addStat(&StatShard::allocationFailures);
 			return {nullptr, 0};
 		}
 		auto result = allocateFlexibleCore(minSize, desiredSize, flags);
-		if (result.first) {
-			s.requestedBytes.fetch_add(minSize, std::memory_order_relaxed);
-			s.returnedBytes.fetch_add(result.second, std::memory_order_relaxed);
-			if (classSize(sizeClass(desiredSize)) < largePageLimit) {
-				s.smallAllocations.fetch_add(1, std::memory_order_relaxed);
+		if (trackStats) {
+			auto &s = stats();
+			if (result.first) {
+				s.requestedBytes.fetch_add(minSize, std::memory_order_relaxed);
+				s.returnedBytes.fetch_add(result.second, std::memory_order_relaxed);
+				if (classSize(sizeClass(desiredSize)) < largePageLimit) {
+					s.smallAllocations.fetch_add(1, std::memory_order_relaxed);
+				} else {
+					s.largeAllocations.fetch_add(1, std::memory_order_relaxed);
+				}
 			} else {
-				s.largeAllocations.fetch_add(1, std::memory_order_relaxed);
+				s.allocationFailures.fetch_add(1, std::memory_order_relaxed);
 			}
-		} else {
-			s.allocationFailures.fetch_add(1, std::memory_order_relaxed);
 		}
 		return result;
 	}
@@ -629,13 +664,13 @@ struct MemoryRegionBase::Impl {
 				if (state->freeList.generation == generation) {
 					auto &localList = state->freeList.freeEntries[desiredSizeClass];
 					if (!localList.empty()) {
-						stats().localFreeListHits.fetch_add(1, std::memory_order_relaxed);
+						addStat(&StatShard::localFreeListHits, 1);
 						return {localList.pop(), desiredClassSize};
 					}
 				}
 				auto &cache = state->freeRangeCache;
 				if (cache.generation == generation && rangeSize(cache.begin, cache.end) >= desiredClassSize) {
-					stats().localRangeCacheHits.fetch_add(1, std::memory_order_relaxed);
+					addStat(&StatShard::localRangeCacheHits, 1);
 					void *result = cache.begin;
 					cache.begin += desiredClassSize;
 					return {result, desiredClassSize};
@@ -647,7 +682,7 @@ struct MemoryRegionBase::Impl {
 
 	std::pair<void *, uintptr_t> allocateFlexibleSlow(uintptr_t minSize, uintptr_t desiredSize,
 	                                                  MemorySource::AllocationFlags flags) {
-		stats().slowPathAllocations.fetch_add(1, std::memory_order_relaxed);
+		addStat(&StatShard::slowPathAllocations, 1);
 		const uintptr_t desiredSizeClass = sizeClass(desiredSize);
 		const uintptr_t desiredClassSize = classSize(desiredSizeClass);
 
@@ -667,7 +702,7 @@ struct MemoryRegionBase::Impl {
 		// Reuse an entry that this thread freed
 		if (!state.freeList.get(desiredSizeClass, generation).empty()) {
 			auto *result = dequeueFreeList(desiredSizeClass);
-			stats().localFreeListHits.fetch_add(1, std::memory_order_relaxed);
+			addStat(&StatShard::localFreeListHits, 1);
 			if (hasFlag(flags, MemorySource::AllocationFlags::InitZero)) {
 				std::memset(result, 0, desiredClassSize);
 			}
@@ -693,7 +728,7 @@ struct MemoryRegionBase::Impl {
 			if (hasFlag(flags, MemorySource::AllocationFlags::InitZero)) {
 				std::memset(result, 0, size);
 			}
-			stats().localRangeCacheHits.fetch_add(1, std::memory_order_relaxed);
+			addStat(&StatShard::localRangeCacheHits, 1);
 			assert(size >= minSize);
 			return {result, size};
 		}
@@ -701,7 +736,7 @@ struct MemoryRegionBase::Impl {
 		const uintptr_t resultSize = desiredClassSize;
 		// Check free list first
 		if (auto *result = dequeueFreeList(desiredSizeClass)) {
-			stats().localFreeListHits.fetch_add(1, std::memory_order_relaxed);
+			addStat(&StatShard::localFreeListHits, 1);
 			if (hasFlag(flags, MemorySource::AllocationFlags::InitZero)) {
 				std::memset(result, 0, resultSize);
 			}
@@ -882,8 +917,8 @@ struct MemoryRegionBase::Impl {
 				if (ptr && s > 0) {
 					memSource->deallocate(ptr, s);
 				}
-				stats().refillFailures.fetch_add(1, std::memory_order_relaxed);
-				stats().upstreamFailures.fetch_add(1, std::memory_order_relaxed);
+				addStat(&StatShard::refillFailures, 1);
+				addStat(&StatShard::upstreamFailures, 1);
 				completion.finish();
 				return {nullptr, 0};
 			}
@@ -895,8 +930,8 @@ struct MemoryRegionBase::Impl {
 			result = reinterpret_cast<std::byte *>(newChunk + 1);
 			assert((usableSize - resultSize) % smallAllocationClassSize == 0);
 
-			stats().refills.fetch_add(1, std::memory_order_relaxed);
-			stats().refillBytes.fetch_add(s, std::memory_order_relaxed);
+			addStat(&StatShard::refills, 1);
+			addStat(&StatShard::refillBytes, s);
 
 			// The smaller of the free range and the rest of the new chunk is not needed now
 			std::byte *spareBegin = result + resultSize;
@@ -944,19 +979,24 @@ struct MemoryRegionBase::Impl {
 		if (!size) {
 			return {nullptr, 0};
 		}
-		auto &s = stats();
-		s.allocationRequests.fetch_add(1, std::memory_order_relaxed);
+		if (trackStats) {
+			auto &s = stats();
+			s.allocationRequests.fetch_add(1, std::memory_order_relaxed);
+		}
 		auto result = allocatePageAlignedCore(size, flags);
-		if (result.first) {
-			s.requestedBytes.fetch_add(size, std::memory_order_relaxed);
-			s.returnedBytes.fetch_add(result.second, std::memory_order_relaxed);
-			if (result.second >= largePageLimit) {
-				s.largeAllocations.fetch_add(1, std::memory_order_relaxed);
+		if (trackStats) {
+			auto &s = stats();
+			if (result.first) {
+				s.requestedBytes.fetch_add(size, std::memory_order_relaxed);
+				s.returnedBytes.fetch_add(result.second, std::memory_order_relaxed);
+				if (result.second >= largePageLimit) {
+					s.largeAllocations.fetch_add(1, std::memory_order_relaxed);
+				} else {
+					s.smallAllocations.fetch_add(1, std::memory_order_relaxed);
+				}
 			} else {
-				s.smallAllocations.fetch_add(1, std::memory_order_relaxed);
+				s.allocationFailures.fetch_add(1, std::memory_order_relaxed);
 			}
-		} else {
-			s.allocationFailures.fetch_add(1, std::memory_order_relaxed);
 		}
 		return result;
 	}
@@ -1035,9 +1075,11 @@ struct MemoryRegionBase::Impl {
 		if (!ptr || !size) {
 			return;
 		}
-		auto &s = stats();
-		s.deallocationRequests.fetch_add(1, std::memory_order_relaxed);
-		s.deallocatedBytes.fetch_add(size, std::memory_order_relaxed);
+		if (trackStats) {
+			auto &s = stats();
+			s.deallocationRequests.fetch_add(1, std::memory_order_relaxed);
+			s.deallocatedBytes.fetch_add(size, std::memory_order_relaxed);
+		}
 		deallocateCore(ptr, size);
 	}
 
@@ -1066,7 +1108,7 @@ struct MemoryRegionBase::Impl {
 	}
 
 	void deallocateSlow(void *ptr, uintptr_t size) noexcept {
-		stats().slowPathDeallocations.fetch_add(1, std::memory_order_relaxed);
+		addStat(&StatShard::slowPathDeallocations, 1);
 		const uint64_t c = sizeClass(size);
 		const uint64_t totalSize = classSize(c);
 
@@ -1095,30 +1137,28 @@ struct MemoryRegionBase::Impl {
 			memoryChunks = next;
 		}
 
-		// Release all large chunks from every shard
+		// Release all large chunks
 		auto *global = memSource ? memSource->getGlobalMemory() : nullptr;
-		for (auto &list : largeChunkShards) {
-			LargeMemoryChunk *chunk = nullptr;
-			{
-				std::lock_guard<std::mutex> lock(list.mutex);
-				chunk = list.begin;
-				list.begin = nullptr;
-				list.end = nullptr;
-			}
-			while (chunk) {
-				auto *next = chunk->next;
-				const uint64_t allocationSize = chunk->getAllocationSize();
-				const bool pageAligned = chunk->isPageAligned();
-				void *data = chunk->getData();
-				if (global) {
-					if (pageAligned) {
-						global->deallocatePageAligned(data, allocationSize);
-					} else {
-						global->deallocate(data, allocationSize);
-					}
+		LargeMemoryChunk *chunk = nullptr;
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			chunk = largeMemoryChunksBegin;
+			largeMemoryChunksBegin = nullptr;
+			largeMemoryChunksEnd = nullptr;
+		}
+		while (chunk) {
+			auto *next = chunk->next;
+			const uint64_t allocationSize = chunk->getAllocationSize();
+			const bool pageAligned = chunk->isPageAligned();
+			void *data = chunk->getData();
+			if (global) {
+				if (pageAligned) {
+					global->deallocatePageAligned(data, allocationSize);
+				} else {
+					global->deallocate(data, allocationSize);
 				}
-				chunk = next;
 			}
+			chunk = next;
 		}
 
 		// Reset free lists
@@ -1132,12 +1172,17 @@ struct MemoryRegionBase::Impl {
 		}
 		incomingBytes.store(0, std::memory_order_relaxed);
 		++generation;
-		chunkBytesCurrent.store(internalSize, std::memory_order_relaxed);
-		chunkBytesHighWater.store(internalSize, std::memory_order_relaxed);
+		if (trackStats) {
+			chunkBytesCurrent.store(internalSize, std::memory_order_relaxed);
+			chunkBytesHighWater.store(internalSize, std::memory_order_relaxed);
+		}
 	}
 
 	MemoryRegionStats getStats() const {
 		MemoryRegionStats s;
+		if (!trackStats) {
+			return s;
+		}
 		for (const auto &shard : statShards) {
 			s.allocation_requests += shard.allocationRequests.load(std::memory_order_relaxed);
 			s.allocation_failures += shard.allocationFailures.load(std::memory_order_relaxed);
@@ -1166,6 +1211,10 @@ struct MemoryRegionBase::Impl {
 // MemoryRegionBase
 //===----------------------------------------------------------------------===//
 
+MemoryRegion::~MemoryRegion() {
+	MemoryRegionBase::deallocateAll(embedded, embedded + sizeof(embedded));
+}
+
 MemoryRegionBase::~MemoryRegionBase() {
 	if (impl_) {
 		impl_->deallocateAll(nullptr, nullptr);
@@ -1174,11 +1223,13 @@ MemoryRegionBase::~MemoryRegionBase() {
 
 MemoryRegionBase::MemoryRegionBase() noexcept = default;
 
-MemoryRegionBase::MemoryRegionBase(MemorySource *memorySource) : impl_(new Impl(memorySource, nullptr, nullptr)) {
+MemoryRegionBase::MemoryRegionBase(MemorySource *memorySource, bool trackStats)
+    : impl_(new Impl(memorySource, nullptr, nullptr, trackStats)) {
 }
 
-MemoryRegionBase::MemoryRegionBase(std::byte *internalBegin, std::byte *internalEnd, MemorySource *memorySource)
-    : impl_(new Impl(memorySource, internalBegin, internalEnd)) {
+MemoryRegionBase::MemoryRegionBase(std::byte *internalBegin, std::byte *internalEnd, MemorySource *memorySource,
+                                   bool trackStats)
+    : impl_(new Impl(memorySource, internalBegin, internalEnd, trackStats)) {
 }
 
 void MemoryRegionBase::deallocateAll(std::byte *internalBegin, std::byte *internalEnd) {

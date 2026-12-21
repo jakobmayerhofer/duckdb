@@ -167,7 +167,8 @@ unsigned MemoryBuffer::FreeListSummary::findNonEmptyInRange(unsigned min, unsign
 // Constructor / destructor
 //===----------------------------------------------------------------------===//
 
-MemoryBuffer::MemoryBuffer(uint64_t bufferSize, uint64_t pageSize) {
+MemoryBuffer::MemoryBuffer(uint64_t bufferSize, uint64_t pageSize, bool trackStats)
+    : track_stats_(trackStats) {
 	// Effective page size must be a multiple of the OS page so that every block start
 	// (arena base + page index * page_size_) is OS-page aligned.
 	const uint64_t osPageSize = static_cast<uint64_t>(MemorySource::getPhysicalPageSize());
@@ -448,7 +449,9 @@ std::pair<void *, uintptr_t> MemoryBuffer::allocateImpl(unsigned minClass, unsig
 		const bool parentLeft = descriptor->isLeft();
 		const bool parentParent = descriptor->getParentBit();
 
-		++stats_.splits;
+		if (track_stats_) {
+			++stats_.splits;
+		}
 
 		const unsigned leftClass = selected - 1;
 		const unsigned rightClass = leftClass ? (leftClass - 1) : 0;
@@ -493,7 +496,9 @@ void MemoryBuffer::deallocateImpl(void *ptr) noexcept {
 			descriptor->state =
 			    Description::buildStateOccupied(descriptor->getParentBit(), otherDescriptor->getParentBit());
 			*otherDescriptor = {};
-			++stats_.merges;
+			if (track_stats_) {
+				++stats_.merges;
+			}
 		} else {
 			Description *otherDescriptor = descriptor - Fibonacci::numbers[descriptor->leftSizeClass];
 			if ((!otherDescriptor->isFree()) || (otherDescriptor->depth != descriptor->depth)) {
@@ -504,7 +509,9 @@ void MemoryBuffer::deallocateImpl(void *ptr) noexcept {
 			    Description::buildStateOccupied(otherDescriptor->getParentBit(), descriptor->getParentBit());
 			*descriptor = {};
 			descriptor = otherDescriptor;
-			++stats_.merges;
+			if (track_stats_) {
+				++stats_.merges;
+			}
 		}
 		descriptor->sizeClass++;
 		descriptor->depth--;
@@ -521,6 +528,9 @@ void MemoryBuffer::deallocateImpl(void *ptr) noexcept {
 
 MemoryBufferStats MemoryBuffer::getStats() const {
 	std::lock_guard<std::mutex> lock(mutex_);
+	if (!track_stats_) {
+		return MemoryBufferStats {};
+	}
 	MemoryBufferStats result = stats_;
 	result.lock_contentions = lock_contentions_.load(std::memory_order_relaxed);
 	return result;
@@ -540,13 +550,19 @@ std::pair<void *, uintptr_t> MemoryBuffer::tryAllocateImpl(uintptr_t minSize, ui
 
 	std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
 	if (!lock.try_lock()) {
-		lock_contentions_.fetch_add(1, std::memory_order_relaxed);
+		if (track_stats_) {
+			lock_contentions_.fetch_add(1, std::memory_order_relaxed);
+		}
 		lock.lock();
 	}
-	++stats_.allocation_requests;
+	if (track_stats_) {
+		++stats_.allocation_requests;
+	}
 
 	if (!memory_ || (minSize > desiredSize) || (minClass >= sizeClassCount) || (maxClassInitial >= sizeClassCount)) {
-		++stats_.allocation_failures;
+		if (track_stats_) {
+			++stats_.allocation_failures;
+		}
 		return {nullptr, 0};
 	}
 
@@ -557,15 +573,19 @@ std::pair<void *, uintptr_t> MemoryBuffer::tryAllocateImpl(uintptr_t minSize, ui
 
 	const auto allocation = allocateImpl(minClass, maxClass);
 	if (!allocation.first) {
-		++stats_.allocation_failures;
+		if (track_stats_) {
+			++stats_.allocation_failures;
+		}
 		return {nullptr, 0};
 	}
 
-	stats_.requested_bytes += static_cast<uint64_t>(minSize);
-	stats_.returned_bytes += static_cast<uint64_t>(allocation.second);
-	stats_.current_allocated_bytes += static_cast<uint64_t>(allocation.second);
-	if (stats_.current_allocated_bytes > stats_.high_water_bytes) {
-		stats_.high_water_bytes = stats_.current_allocated_bytes;
+	if (track_stats_) {
+		stats_.requested_bytes += static_cast<uint64_t>(minSize);
+		stats_.returned_bytes += static_cast<uint64_t>(allocation.second);
+		stats_.current_allocated_bytes += static_cast<uint64_t>(allocation.second);
+		if (stats_.current_allocated_bytes > stats_.high_water_bytes) {
+			stats_.high_water_bytes = stats_.current_allocated_bytes;
+		}
 	}
 	return allocation;
 }
@@ -618,16 +638,20 @@ void MemoryBuffer::deallocate(void *ptr) noexcept {
 
 	std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
 	if (!lock.try_lock()) {
-		lock_contentions_.fetch_add(1, std::memory_order_relaxed);
+		if (track_stats_) {
+			lock_contentions_.fetch_add(1, std::memory_order_relaxed);
+		}
 		lock.lock();
 	}
 
 	Description *descriptor = descriptions_ + getPageIndex(ptr);
 	const uint64_t size = Fibonacci::numbers[descriptor->sizeClass] * page_size_;
-	++stats_.deallocation_requests;
-	stats_.deallocated_bytes += size;
-	assert(stats_.current_allocated_bytes >= size);
-	stats_.current_allocated_bytes -= size;
+	if (track_stats_) {
+		++stats_.deallocation_requests;
+		stats_.deallocated_bytes += size;
+		assert(stats_.current_allocated_bytes >= size);
+		stats_.current_allocated_bytes -= size;
+	}
 	deallocateImpl(ptr);
 }
 

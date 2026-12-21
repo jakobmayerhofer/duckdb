@@ -7,7 +7,6 @@
 #include "duckdb/storage/umbra_buffer_allocator.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -15,17 +14,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
-#include <memory>
-#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -109,19 +104,6 @@ std::string SanitizeOneLine(const std::string &input) {
 		}
 	}
 	return result;
-}
-
-bool GetEnvString(const char *name, std::string &out) {
-	const char *value = std::getenv(name);
-	if (!value) {
-		return false;
-	}
-	std::string trimmed = Trim(value);
-	if (trimmed.empty()) {
-		return false;
-	}
-	out = trimmed;
-	return true;
 }
 
 bool ParseU64Digits(const std::string &input, uint64_t &out) {
@@ -242,10 +224,8 @@ bool ParseModeList(const std::string &input, std::vector<std::string> &modes, st
 		if (token == "all") {
 			add_mode("baseline");
 			add_mode("umbra");
-		} else if (token == "baseline" || token == "umbra" || token == "umbra-no-fallback") {
+		} else if (token == "baseline" || token == "umbra") {
 			add_mode(token);
-		} else if (token == "umbra_no_fallback") {
-			add_mode("umbra-no-fallback");
 		} else {
 			err = "unknown mode '" + raw + "'";
 			return false;
@@ -259,7 +239,6 @@ bool ParseModeList(const std::string &input, std::vector<std::string> &modes, st
 }
 
 struct WorkloadSelection {
-	bool direct = false;
 	bool sql = false;
 	bool tpch = false;
 	bool ssb = false;
@@ -283,11 +262,12 @@ bool ParseWorkloadList(const std::string &input, WorkloadSelection &out, std::st
 			return false;
 		}
 		if (token == "all") {
-			out.direct = true;
 			out.sql = true;
 			out.tpch = true;
-		} else if (token == "direct") {
-			out.direct = true;
+			out.ssb = true;
+			out.tpcds = true;
+			out.job = true;
+			out.clickbench = true;
 		} else if (token == "sql") {
 			out.sql = true;
 		} else if (token == "tpch") {
@@ -310,19 +290,16 @@ bool ParseWorkloadList(const std::string &input, WorkloadSelection &out, std::st
 			return false;
 		}
 	}
-	if (!out.direct && !out.sql && !out.tpch && !out.ssb && !out.tpcds && !out.job && !out.clickbench) {
+	if (!out.sql && !out.tpch && !out.ssb && !out.tpcds && !out.job && !out.clickbench) {
 		err = "no workload selected";
 		return false;
 	}
-	if (out.direct && out.sql && out.tpch && !out.ssb && !out.tpcds && !out.job && !out.clickbench) {
+	if (out.sql && out.tpch && out.ssb && out.tpcds && out.job && out.clickbench) {
 		out.label = "all";
-	} else if (!out.direct && !out.sql && !out.tpch && out.ssb && out.tpcds && out.job && out.clickbench) {
+	} else if (!out.sql && !out.tpch && out.ssb && out.tpcds && out.job && out.clickbench) {
 		out.label = "bench";
 	} else {
 		std::vector<std::string> parts;
-		if (out.direct) {
-			parts.push_back("direct");
-		}
 		if (out.sql) {
 			parts.push_back("sql");
 		}
@@ -433,126 +410,27 @@ std::string JoinQueryList(const std::vector<int> &queries) {
 
 struct BenchOptions {
 	std::vector<std::string> modes = {"baseline", "umbra"};
-	uint64_t arena_size = 0; // 0 = auto (40% of system available memory)
-	uint64_t page_size = 64 * kKiB;
-	idx_t threads = 1;
-	uint64_t direct_ops = 50000;
+	uint64_t arena_size = 0; // 0 = auto (arena_percent of memory_limit)
+	double arena_percent = 40.0; // arena percentage of memory_limit when arena_size == 0
+	idx_t threads = 32;
 	uint64_t sql_iterations = 1;
-	WorkloadSelection workloads = {true, true, true, false, false, false, false, "all"};
+	WorkloadSelection workloads = {true, false, false, false, false, false, "sql"};
 	double tpch_sf = 0.1;
 	QuerySelection queries;
 	uint64_t tpch_iterations = 1;
-	std::string data_dir = "/tmp/scope1_bench";
+	std::string data_dir = "/tmp/scope1_bench_run";
 	double tpcds_sf = 1.0;
 	uint64_t bench_iterations = 1;
 	uint64_t bench_warmup = 0;
 	bool has_max_memory = false;
 	uint64_t max_memory = 0;
+	std::string temp_directory;
+	bool has_max_temp_size = false;
+	uint64_t max_temp_size = 0;
 	std::string extension_directory;
 	bool allow_unsigned_extensions = false;
+	bool tracking_stats = false;
 };
-
-bool ApplyEnv(BenchOptions &opt, std::string &err) {
-	std::string value;
-	if (GetEnvString("UMBRA_BENCH_MODE", value)) {
-		if (!ParseModeList(value, opt.modes, err)) {
-			err = "UMBRA_BENCH_MODE: " + err;
-			return false;
-		}
-	}
-	if (GetEnvString("UMBRA_BENCH_ARENA_SIZE", value)) {
-		if (!ParseSizeValue(value, true, opt.arena_size, err)) {
-			err = "UMBRA_BENCH_ARENA_SIZE: " + err;
-			return false;
-		}
-	}
-	if (GetEnvString("UMBRA_BENCH_PAGE_SIZE", value)) {
-		if (!ParseSizeValue(value, false, opt.page_size, err)) {
-			err = "UMBRA_BENCH_PAGE_SIZE: " + err;
-			return false;
-		}
-	}
-	if (GetEnvString("UMBRA_BENCH_THREADS", value)) {
-		uint64_t parsed = 0;
-		if (!ParseU64Option(value, "UMBRA_BENCH_THREADS", parsed, err)) {
-			return false;
-		}
-		if (parsed < 1) {
-			err = "UMBRA_BENCH_THREADS must be >= 1";
-			return false;
-		}
-		opt.threads = static_cast<idx_t>(parsed);
-	}
-	if (GetEnvString("UMBRA_BENCH_DIRECT_OPS", value)) {
-		if (!ParseU64Option(value, "UMBRA_BENCH_DIRECT_OPS", opt.direct_ops, err)) {
-			return false;
-		}
-	}
-	if (GetEnvString("UMBRA_BENCH_SQL_ITERATIONS", value)) {
-		if (!ParseU64Option(value, "UMBRA_BENCH_SQL_ITERATIONS", opt.sql_iterations, err)) {
-			return false;
-		}
-	}
-	if (GetEnvString("UMBRA_BENCH_WORKLOAD", value)) {
-		if (!ParseWorkloadList(value, opt.workloads, err)) {
-			err = "UMBRA_BENCH_WORKLOAD: " + err;
-			return false;
-		}
-	}
-	if (GetEnvString("UMBRA_BENCH_TPCH_SF", value)) {
-		if (!ParseDoubleValue(value, opt.tpch_sf, err)) {
-			err = "UMBRA_BENCH_TPCH_SF: " + err;
-			return false;
-		}
-	}
-	if (GetEnvString("UMBRA_BENCH_QUERIES", value)) {
-		if (!ParseQueryList(value, opt.queries, err)) {
-			err = "UMBRA_BENCH_QUERIES: " + err;
-			return false;
-		}
-	}
-	if (GetEnvString("UMBRA_BENCH_TPCH_ITERATIONS", value)) {
-		if (!ParseU64Option(value, "UMBRA_BENCH_TPCH_ITERATIONS", opt.tpch_iterations, err)) {
-			return false;
-		}
-	}
-	if (GetEnvString("UMBRA_BENCH_DATA_DIR", value)) {
-		opt.data_dir = value;
-	}
-	if (GetEnvString("UMBRA_BENCH_TPCDS_SF", value)) {
-		if (!ParseDoubleValue(value, opt.tpcds_sf, err)) {
-			err = "UMBRA_BENCH_TPCDS_SF: " + err;
-			return false;
-		}
-	}
-	if (GetEnvString("UMBRA_BENCH_BENCH_ITERATIONS", value)) {
-		if (!ParseU64Option(value, "UMBRA_BENCH_BENCH_ITERATIONS", opt.bench_iterations, err)) {
-			return false;
-		}
-	}
-	if (GetEnvString("UMBRA_BENCH_BENCH_WARMUP", value)) {
-		if (!ParseU64Option(value, "UMBRA_BENCH_BENCH_WARMUP", opt.bench_warmup, err)) {
-			return false;
-		}
-	}
-	if (GetEnvString("UMBRA_BENCH_MAX_MEMORY", value)) {
-		uint64_t parsed = 0;
-		if (!ParseSizeValue(value, true, parsed, err)) {
-			err = "UMBRA_BENCH_MAX_MEMORY: " + err;
-			return false;
-		}
-		opt.has_max_memory = parsed != 0;
-		opt.max_memory = parsed;
-	}
-	if (GetEnvString("UMBRA_BENCH_EXTENSION_DIRECTORY", value)) {
-		opt.extension_directory = value;
-	}
-	if (GetEnvString("UMBRA_BENCH_ALLOW_UNSIGNED", value)) {
-		const std::string lower = ToLower(value);
-		opt.allow_unsigned_extensions = (lower == "1" || lower == "true" || lower == "yes" || lower == "on");
-	}
-	return true;
-}
 
 bool ApplyCli(int argc, char **argv, BenchOptions &opt, std::string &err) {
 	for (int i = 1; i < argc; i++) {
@@ -572,6 +450,19 @@ bool ApplyCli(int argc, char **argv, BenchOptions &opt, std::string &err) {
 			value = arg.substr(eq + 1);
 		} else {
 			key = arg.substr(2);
+			for (char &c : key) {
+				if (c == '_') {
+					c = '-';
+				}
+			}
+			if (key == "allow-unsigned-extensions") {
+				opt.allow_unsigned_extensions = true;
+				continue;
+			}
+			if (key == "tracking-stats") {
+				opt.tracking_stats = true;
+				continue;
+			}
 			if (i + 1 >= argc || std::string(argv[i + 1]).rfind("--", 0) == 0) {
 				err = "missing value for --" + key;
 				return false;
@@ -583,6 +474,16 @@ bool ApplyCli(int argc, char **argv, BenchOptions &opt, std::string &err) {
 				c = '-';
 			}
 		}
+		if (key == "allow-unsigned-extensions") {
+			const std::string lower = ToLower(Trim(value));
+			opt.allow_unsigned_extensions = (lower == "1" || lower == "true" || lower == "yes" || lower == "on");
+			continue;
+		}
+		if (key == "tracking-stats") {
+			const std::string lower = ToLower(Trim(value));
+			opt.tracking_stats = (lower == "1" || lower == "true" || lower == "yes" || lower == "on");
+			continue;
+		}
 		if (key == "mode") {
 			if (!ParseModeList(value, opt.modes, err)) {
 				return false;
@@ -591,8 +492,8 @@ bool ApplyCli(int argc, char **argv, BenchOptions &opt, std::string &err) {
 			if (!ParseSizeValue(value, true, opt.arena_size, err)) {
 				return false;
 			}
-		} else if (key == "page-size") {
-			if (!ParseSizeValue(value, false, opt.page_size, err)) {
+		} else if (key == "arena-percent") {
+			if (!ParseDoubleValue(value, opt.arena_percent, err)) {
 				return false;
 			}
 		} else if (key == "threads") {
@@ -605,10 +506,6 @@ bool ApplyCli(int argc, char **argv, BenchOptions &opt, std::string &err) {
 				return false;
 			}
 			opt.threads = static_cast<idx_t>(parsed);
-		} else if (key == "direct-ops") {
-			if (!ParseU64Option(value, "--direct-ops", opt.direct_ops, err)) {
-				return false;
-			}
 		} else if (key == "sql-iterations") {
 			if (!ParseU64Option(value, "--sql-iterations", opt.sql_iterations, err)) {
 				return false;
@@ -650,6 +547,17 @@ bool ApplyCli(int argc, char **argv, BenchOptions &opt, std::string &err) {
 			}
 			opt.has_max_memory = parsed != 0;
 			opt.max_memory = parsed;
+		} else if (key == "temp-dir") {
+			opt.temp_directory = value;
+		} else if (key == "max-temp-size") {
+			uint64_t parsed = 0;
+			if (!ParseSizeValue(value, true, parsed, err)) {
+				return false;
+			}
+			opt.has_max_temp_size = parsed != 0;
+			opt.max_temp_size = parsed;
+		} else if (key == "extension-directory") {
+			opt.extension_directory = value;
 		} else {
 			err = "unknown option --" + key;
 			return false;
@@ -667,8 +575,8 @@ bool ValidateOptions(const BenchOptions &opt, std::string &err) {
 		err = "threads must be >= 1";
 		return false;
 	}
-	if (opt.page_size == 0) {
-		err = "page-size must be > 0";
+	if (!(opt.arena_percent > 0.0) || opt.arena_percent > 100.0) {
+		err = "arena-percent must be in (0, 100]";
 		return false;
 	}
 	if (opt.workloads.label.empty()) {
@@ -707,26 +615,24 @@ bool ValidateOptions(const BenchOptions &opt, std::string &err) {
 void PrintUsage(const char *program) {
 	std::cout << "Usage: " << program << " [options]\n"
 	          << "\n"
-	          << "A/B benchmark harness for the opt-in Umbra MemoryBuffer + MemoryRegion backing of DuckDB's\n"
-	          << "BufferAllocator. Each selected mode runs sequentially against a fresh in-memory database\n"
-	          << "under the same workload. Flags accept '--key value' or '--key=value'. Environment variables\n"
-	          << "provide defaults that CLI flags override.\n"
+	          << "A/B benchmark harness for the opt-in Umbra MemoryBuffer + MemoryRegion arena backing of\n"
+	          << "DuckDB's BufferAllocator. Each selected mode runs sequentially against a fresh in-memory\n"
+	          << "database under the same workload. Flags accept '--key value' or '--key=value'.\n"
 	          << "\n"
 	          << "Options:\n"
-	          << "  --mode M            baseline | umbra | umbra-no-fallback | all (default: all; comma list allowed)\n"
-	          << "                       baseline:         enable_umbra_buffer_allocator=false\n"
-	          << "                       umbra:            enabled=true, fallback=true\n"
-	          << "                       umbra-no-fallback: enabled=true, fallback=false (arena-only; OOM expected if\n"
-	          << "                                         the arena is too small for the workload)\n"
+	          << "  --mode M            baseline | umbra | all (default: baseline,umbra; comma list allowed)\n"
+	          << "                       baseline: enable_umbra_buffer_allocator=false\n"
+	          << "                       umbra:    lazy-budgeted arena with query-scoped MemoryRegions;\n"
+	          << "                                 strict OOM errors, no fallback\n"
 	          << "  --arena-size SIZE   Umbra arena size, bytes with optional K/M/G/KiB/MiB/GiB suffix;\n"
-	          << "                      0 or 'auto' = default (40% of system available memory) (default: auto)\n"
-	          << "  --page-size SIZE    Umbra Fibonacci base page size (default: 65536)\n"
-	          << "  --threads N         Threads for the direct workload and SQL 'SET threads = N' (default: 1)\n"
-	          << "  --direct-ops N      Total direct allocator operations across worker threads (default: 50000)\n"
+	          << "                      0 or 'auto' = --arena-percent of memory_limit (default: 0)\n"
+	          << "  --arena-percent P   arena percentage of total memory_limit when --arena-size is auto\n"
+	          << "                      (default: 40.0, valid range (0, 100])\n"
+	          << "  --threads N         SQL 'SET threads = N' and worker thread count (default: 32)\n"
 	          << "  --sql-iterations N  Repetitions of the synthetic SQL query set (default: 1)\n"
-	          << "  --workload W        direct | sql | tpch | ssb | tpcds | job | clickbench | bench | all\n"
-	          << "                      (default: all; comma list allowed; 'bench' = all four external suites;\n"
-	          << "                       'all' keeps the legacy direct+sql+tpch set)\n"
+	          << "  --workload W        sql | tpch | ssb | tpcds | job | clickbench | bench | all\n"
+	          << "                      (default: sql; comma list allowed; 'bench' = ssb+tpcds+job+clickbench;\n"
+	          << "                       'all' = sql+tpch+bench)\n"
 	          << "  --tpch-sf SF        TPC-H scale factor for dbgen (default: 0.1; e.g. 1)\n"
 	          << "  --tpcds-sf SF       TPC-DS scale factor for dsdgen (default: 1)\n"
 	          << "  --queries LIST      Comma-separated query numbers subset, or 'all'. Defaults: TPC-H\n"
@@ -735,21 +641,19 @@ void PrintUsage(const char *program) {
 	          << "  --tpch-iterations N Repetitions of the TPC-H query list after one dbgen (default: 1)\n"
 	          << "  --bench-iterations N Repetitions of an external benchmark's query list (default: 1)\n"
 	          << "  --bench-warmup N    Unmeasured warmup passes over an external benchmark's query list (default: 0)\n"
-	          << "  --data-dir DIR      Data directory for ssb/job/clickbench (default: /tmp/scope1_bench);\n"
+	          << "  --data-dir DIR      Data directory for ssb/job/clickbench (default: /tmp/scope1_bench_run);\n"
 	          << "                      expects DIR/<bench>/setup.sql and DIR/<bench>/queries/*.sql\n"
 	          << "  --max-memory SIZE   Optional config.options.maximum_memory (default: DuckDB default)\n"
+	          << "  --temp-dir DIR      Temporary directory for spilling (default: none / in-memory)\n"
+	          << "  --max-temp-size SIZE Maximum temp directory size (default: DuckDB default 90% disk)\n"
+	          << "  --extension-directory DIR  Directory to load DuckDB extensions from (default: DuckDB default)\n"
+	          << "  --allow-unsigned-extensions  Allow unsigned extensions (only applied when\n"
+	          << "                      --extension-directory is set; boolean flag, no value)\n"
+	          << "  --tracking-stats    Enable Umbra allocator hot-path statistics recording\n"
+	          << "                      (default: off for pure-speed measurements)\n"
 	          << "  --help, -h          Show this help and exit\n"
 	          << "\n"
-	          << "Environment fallbacks:\n"
-	          << "  UMBRA_BENCH_MODE, UMBRA_BENCH_ARENA_SIZE, UMBRA_BENCH_PAGE_SIZE, UMBRA_BENCH_THREADS,\n"
-	          << "  UMBRA_BENCH_DIRECT_OPS, UMBRA_BENCH_SQL_ITERATIONS, UMBRA_BENCH_WORKLOAD,\n"
-	          << "  UMBRA_BENCH_TPCH_SF, UMBRA_BENCH_QUERIES, UMBRA_BENCH_TPCH_ITERATIONS, UMBRA_BENCH_MAX_MEMORY,\n"
-	          << "  UMBRA_BENCH_DATA_DIR, UMBRA_BENCH_TPCDS_SF, UMBRA_BENCH_BENCH_ITERATIONS, UMBRA_BENCH_BENCH_WARMUP\n"
-	          << "\n"
 	          << "Workloads:\n"
-	          << "  direct  Multi-threaded random AllocateData/FreeData/ReallocateData stress through the\n"
-	          << "          BufferAllocator with sizes below and above 32 KiB, marker verification, bounded\n"
-	          << "          live bytes, reallocations and cross-thread frees. Works in all modes.\n"
 	          << "  sql     Synthetic analytical queries (aggregation, GROUP BY/ORDER BY, hash join, window\n"
 	          << "          functions, string_agg/list, top-k sort) with deterministic result checks.\n"
 	          << "  tpch    Attempts 'LOAD tpch' (with extension autoinstall disabled), 'CALL dbgen(sf=SF)'\n"
@@ -763,24 +667,24 @@ void PrintUsage(const char *program) {
 	          << "\n"
 	          << "Output:\n"
 	          << "  Human-readable headers/summaries ('=== MODE <name> ===', 'summary: ...') plus stable\n"
-	          << "  key=value lines per mode (mode, enabled, workload, threads, mode_status, elapsed_ms, ops,\n"
-	          << "  ops_per_sec, ns_per_op, queries, queries_per_sec, rss_bytes, rss_peak_bytes,\n"
-	          << "  logical_used_bytes, logical_max_bytes, fallback_*, arena_*, buffer_*, region_*,\n"
-	          << "  histogram_<bitwidth>=count for non-zero buckets). 'ops'/'ops_per_sec'/'ns_per_op' refer to\n"
-	          << "  the direct workload; 'queries_per_sec' is over the SQL/TPC-H query phases (setup excluded).\n"
+	          << "  key=value lines per mode (mode, enabled, workload, threads, mode_status, elapsed_ms,\n"
+	          << "  queries, queries_per_sec, rss_bytes, rss_peak_bytes, logical_used_bytes,\n"
+	          << "  logical_max_bytes, arena_*, budget_*, buffer_*, query_region_*).\n"
+	          << "  'queries_per_sec' is over the SQL/TPC-H/external query phases (setup excluded).\n"
 	          << "  tpch_available is -1 when TPC-H was not requested.\n"
 	          << "\n"
 	          << "Exit status:\n"
 	          << "  0  Harness ran and at least one selected mode completed (skipped TPC-H counts as success).\n"
 	          << "     A failed mode prints mode_status=failed and error=... and does not stop other modes.\n"
 	          << "  1  Every selected mode failed (workload/database error).\n"
-	          << "  2  Invalid arguments or environment configuration.\n"
+	          << "  2  Invalid arguments.\n"
 	          << "\n"
 	          << "Examples:\n"
 	          << "  " << program << "\n"
-	          << "  " << program << " --mode baseline,umbra --workload direct --threads 4 --direct-ops 100000\n"
-	          << "  UMBRA_BENCH_ARENA_SIZE=512MiB " << program << " --workload sql --sql-iterations 3\n"
-	          << "  " << program << " --mode umbra-no-fallback --arena-size 1G --workload all --tpch-sf 0.1\n";
+	          << "  " << program << " --workload sql --mode baseline,umbra --threads 4 --sql-iterations 3\n"
+	          << "  " << program << " --workload tpch --mode umbra --arena-size 1G --tpch-sf 0.1\n"
+	          << "  " << program << " --workload tpcds --tpcds-sf 1 --extension-directory /path/to/extensions --allow-unsigned-extensions\n"
+	          << "  " << program << " --workload bench --data-dir /tmp/scope1_bench_run --mode baseline,umbra --arena-percent 40\n";
 }
 
 //===--------------------------------------------------------------------===//
@@ -834,417 +738,6 @@ RssInfo GetRssInfo() {
 
 double ElapsedMs(Clock::time_point start, Clock::time_point end) {
 	return std::chrono::duration<double, std::milli>(end - start).count();
-}
-
-//===--------------------------------------------------------------------===//
-// Direct allocator workload
-//===--------------------------------------------------------------------===//
-
-struct AllocRecord {
-	data_ptr_t ptr = nullptr;
-	idx_t size = 0;
-	uint64_t tag = 0;
-	uint32_t owner = 0;
-};
-
-struct Bag {
-	std::mutex mutex;
-	std::vector<AllocRecord> records;
-};
-
-struct DirectContext {
-	BufferAllocator *allocator = nullptr;
-	idx_t threads = 1;
-	uint64_t per_thread_budget = 0;
-	std::atomic<uint64_t> ops {0};
-	std::atomic<bool> failed {false};
-	std::mutex error_mutex;
-	std::string error;
-	std::unique_ptr<std::atomic<int64_t>[]> charged;
-	std::unique_ptr<Bag[]> bags;
-
-	void Fail(const std::string &message) {
-		std::lock_guard<std::mutex> guard(error_mutex);
-		if (!failed.load(std::memory_order_relaxed)) {
-			failed.store(true, std::memory_order_relaxed);
-			error = message;
-		}
-	}
-
-	std::string GetError() {
-		std::lock_guard<std::mutex> guard(error_mutex);
-		return error;
-	}
-};
-
-struct SizeDist {
-	explicit SizeDist(uint64_t seed_p) : state(seed_p) {
-	}
-	uint64_t Next() {
-		uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
-		z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-		z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-		return z ^ (z >> 31);
-	}
-	uint64_t state;
-};
-
-uint8_t MarkerByte(uint64_t tag, idx_t index) {
-	uint64_t x = tag ^ (static_cast<uint64_t>(index) * 0x9E3779B97F4A7C15ULL);
-	x ^= x >> 29;
-	x *= 0xBF58476D1CE4E5B9ULL;
-	x ^= x >> 32;
-	return static_cast<uint8_t>(x & 0xFF);
-}
-
-void WriteMarker(data_ptr_t ptr, idx_t size, uint64_t tag) {
-	if (size <= 64) {
-		for (idx_t i = 0; i < size; i++) {
-			ptr[i] = MarkerByte(tag, i);
-		}
-		return;
-	}
-	for (idx_t i = 0; i < 32; i++) {
-		ptr[i] = MarkerByte(tag, i);
-		ptr[size - 1 - i] = MarkerByte(tag, size - 1 - i);
-	}
-}
-
-bool VerifyMarker(const_data_ptr_t ptr, idx_t size, uint64_t tag) {
-	if (size <= 64) {
-		for (idx_t i = 0; i < size; i++) {
-			if (ptr[i] != MarkerByte(tag, i)) {
-				return false;
-			}
-		}
-		return true;
-	}
-	for (idx_t i = 0; i < 32; i++) {
-		if (ptr[i] != MarkerByte(tag, i)) {
-			return false;
-		}
-		if (ptr[size - 1 - i] != MarkerByte(tag, size - 1 - i)) {
-			return false;
-		}
-	}
-	return true;
-}
-
-idx_t PickDirectSize(SizeDist &rng) {
-	const uint64_t roll = rng.Next() % 100;
-	const uint64_t value = rng.Next();
-	if (roll < 60) {
-		return static_cast<idx_t>(1 + value % (32ULL * kKiB)); // 1..32768
-	}
-	if (roll < 85) {
-		return static_cast<idx_t>(32ULL * kKiB + 1 + value % (224ULL * kKiB)); // 32769..262144
-	}
-	if (roll < 95) {
-		return static_cast<idx_t>(256ULL * kKiB + 1 + value % (768ULL * kKiB)); // 262145..1048576
-	}
-	return static_cast<idx_t>(1 + value % 4096);
-}
-
-void ReleaseDirectRecord(DirectContext &ctx, const AllocRecord &rec) {
-	if (!VerifyMarker(rec.ptr, rec.size, rec.tag)) {
-		ctx.Fail("marker mismatch before free (owner=" + std::to_string(rec.owner) +
-		         ", size=" + std::to_string(static_cast<uint64_t>(rec.size)) + ")");
-	}
-	try {
-		ctx.allocator->FreeData(rec.ptr, rec.size);
-		ctx.ops.fetch_add(1, std::memory_order_relaxed);
-	} catch (const std::exception &ex) {
-		ctx.Fail(std::string("FreeData threw: ") + ex.what());
-	}
-	ctx.charged[rec.owner].fetch_sub(static_cast<int64_t>(rec.size), std::memory_order_relaxed);
-}
-
-class DirectWorker {
-public:
-	DirectWorker(DirectContext &ctx_p, idx_t tid_p, uint64_t iters_p)
-	    : ctx(ctx_p), tid(tid_p), iters(iters_p),
-	      rng(0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(tid_p + 1) * 0xD1B54A32D192ED03ULL)),
-	      charge(ctx_p.charged[tid_p]) {
-	}
-
-	void Run() {
-		for (uint64_t i = 0; i < iters; i++) {
-			if (ctx.failed.load(std::memory_order_relaxed)) {
-				break;
-			}
-			const uint64_t roll = rng.Next() % 100;
-			bool did = false;
-			if (roll < 42) {
-				did = AllocateOne();
-			} else if (roll < 62) {
-				did = ReallocateOne();
-			} else if (roll < 90) {
-				if (ctx.threads > 1 && (rng.Next() % 4) == 0) {
-					did = PushAndPopOne();
-				} else {
-					did = FreeLocalOne();
-				}
-			} else {
-				did = PopBagOne();
-			}
-			if (!did && !ctx.failed.load(std::memory_order_relaxed)) {
-				did = AllocateOne();
-				if (!did) {
-					did = FreeLocalOne();
-				}
-				if (!did) {
-					did = PopBagOne();
-				}
-				if (!did) {
-					did = ReallocateOne();
-				}
-			}
-		}
-		while (!active.empty()) {
-			AllocRecord rec = active.back();
-			active.pop_back();
-			ReleaseDirectRecord(ctx, rec);
-		}
-	}
-
-private:
-	bool TryCharge(int64_t bytes) {
-		if (bytes <= 0) {
-			return true;
-		}
-		int64_t current = charge.load(std::memory_order_relaxed);
-		while (true) {
-			if (static_cast<uint64_t>(current) + static_cast<uint64_t>(bytes) > ctx.per_thread_budget) {
-				return false;
-			}
-			if (charge.compare_exchange_weak(current, current + bytes, std::memory_order_relaxed)) {
-				return true;
-			}
-		}
-	}
-
-	void Uncharge(int64_t bytes) {
-		if (bytes > 0) {
-			charge.fetch_sub(bytes, std::memory_order_relaxed);
-		}
-	}
-
-	bool AllocateOne() {
-		const idx_t size = PickDirectSize(rng);
-		if (!TryCharge(static_cast<int64_t>(size))) {
-			return false;
-		}
-		data_ptr_t ptr = nullptr;
-		try {
-			ptr = ctx.allocator->AllocateData(size);
-		} catch (const std::exception &ex) {
-			Uncharge(static_cast<int64_t>(size));
-			ctx.Fail("AllocateData(" + std::to_string(static_cast<uint64_t>(size)) + ") threw: " + ex.what());
-			return false;
-		}
-		if (!ptr) {
-			Uncharge(static_cast<int64_t>(size));
-			ctx.Fail("AllocateData returned null");
-			return false;
-		}
-		const uint64_t tag = (static_cast<uint64_t>(tid) << 32) | (++tag_counter);
-		WriteMarker(ptr, size, tag);
-		active.push_back(AllocRecord {ptr, size, tag, static_cast<uint32_t>(tid)});
-		ctx.ops.fetch_add(1, std::memory_order_relaxed);
-		return true;
-	}
-
-	bool FreeLocalOne() {
-		if (active.empty()) {
-			return false;
-		}
-		const idx_t index = static_cast<idx_t>(rng.Next() % active.size());
-		const AllocRecord rec = active[index];
-		active[index] = active.back();
-		active.pop_back();
-		ReleaseDirectRecord(ctx, rec);
-		return true;
-	}
-
-	bool ReallocateOne() {
-		if (active.empty()) {
-			return false;
-		}
-		const idx_t index = static_cast<idx_t>(rng.Next() % active.size());
-		AllocRecord &rec = active[index];
-		const idx_t old_size = rec.size;
-		idx_t new_size = PickDirectSize(rng);
-		if (new_size == old_size) {
-			new_size += 1;
-		}
-		const int64_t delta = static_cast<int64_t>(new_size) - static_cast<int64_t>(old_size);
-		if (delta > 0 && !TryCharge(delta)) {
-			return false;
-		}
-		if (!VerifyMarker(rec.ptr, old_size, rec.tag)) {
-			if (delta > 0) {
-				Uncharge(delta);
-			}
-			ctx.Fail("marker mismatch before reallocate");
-			return false;
-		}
-		data_ptr_t new_ptr = nullptr;
-		try {
-			new_ptr = ctx.allocator->ReallocateData(rec.ptr, old_size, new_size);
-		} catch (const std::exception &ex) {
-			if (delta > 0) {
-				Uncharge(delta);
-			}
-			ctx.Fail("ReallocateData(" + std::to_string(static_cast<uint64_t>(old_size)) + "->" +
-			         std::to_string(static_cast<uint64_t>(new_size)) + ") threw: " + ex.what());
-			return false;
-		}
-		if (!new_ptr) {
-			if (delta > 0) {
-				Uncharge(delta);
-			}
-			ctx.Fail("ReallocateData returned null");
-			return false;
-		}
-		const idx_t check_len = std::min<idx_t>(std::min<idx_t>(old_size, new_size), 32);
-		bool preserved = true;
-		for (idx_t i = 0; i < check_len; i++) {
-			if (new_ptr[i] != MarkerByte(rec.tag, i)) {
-				preserved = false;
-				break;
-			}
-		}
-		if (delta < 0) {
-			Uncharge(-delta);
-		}
-		rec.ptr = new_ptr;
-		rec.size = new_size;
-		WriteMarker(new_ptr, new_size, rec.tag);
-		ctx.ops.fetch_add(1, std::memory_order_relaxed);
-		if (!preserved) {
-			ctx.Fail("reallocation did not preserve marker bytes");
-		}
-		return true;
-	}
-
-	bool PopBagOne() {
-		AllocRecord rec;
-		bool found = false;
-		{
-			std::lock_guard<std::mutex> guard(ctx.bags[tid].mutex);
-			if (!ctx.bags[tid].records.empty()) {
-				rec = ctx.bags[tid].records.back();
-				ctx.bags[tid].records.pop_back();
-				found = true;
-			}
-		}
-		if (!found) {
-			return false;
-		}
-		ReleaseDirectRecord(ctx, rec);
-		return true;
-	}
-
-	bool PushAndPopOne() {
-		if (active.empty()) {
-			return false;
-		}
-		const idx_t index = static_cast<idx_t>(rng.Next() % active.size());
-		const AllocRecord rec = active[index];
-		active[index] = active.back();
-		active.pop_back();
-		const idx_t target = (tid + 1) % ctx.threads;
-		{
-			std::lock_guard<std::mutex> guard(ctx.bags[target].mutex);
-			ctx.bags[target].records.push_back(rec);
-		}
-		return PopBagOne();
-	}
-
-	DirectContext &ctx;
-	idx_t tid;
-	uint64_t iters;
-	SizeDist rng;
-	std::atomic<int64_t> &charge;
-	std::vector<AllocRecord> active;
-	uint64_t tag_counter = 0;
-};
-
-void DrainDirectBags(DirectContext &ctx) {
-	for (idx_t tid = 0; tid < ctx.threads; tid++) {
-		std::vector<AllocRecord> pending;
-		{
-			std::lock_guard<std::mutex> guard(ctx.bags[tid].mutex);
-			pending.swap(ctx.bags[tid].records);
-		}
-		for (const auto &rec : pending) {
-			ReleaseDirectRecord(ctx, rec);
-		}
-	}
-}
-
-struct DirectOutcome {
-	double elapsed_ms = 0;
-	uint64_t ops = 0;
-	bool failed = false;
-	std::string error;
-};
-
-DirectOutcome RunDirectWorkload(DatabaseInstance &db, const BenchOptions &opt) {
-	DirectOutcome out;
-	try {
-		DirectContext ctx;
-		ctx.allocator = &BufferAllocator::Get(db);
-		ctx.threads = opt.threads;
-		const uint64_t threads_u64 = static_cast<uint64_t>(std::max<idx_t>(1, opt.threads));
-		const uint64_t per_thread_budget = std::max<uint64_t>(256ULL * kKiB, (64ULL * kMiB) / threads_u64);
-		ctx.per_thread_budget = per_thread_budget;
-		ctx.charged.reset(new std::atomic<int64_t>[opt.threads]);
-		for (idx_t i = 0; i < opt.threads; i++) {
-			ctx.charged[i].store(0, std::memory_order_relaxed);
-		}
-		ctx.bags.reset(new Bag[opt.threads]);
-
-		std::string spawn_error;
-		const auto start = Clock::now();
-		std::vector<std::thread> workers;
-		try {
-			const uint64_t base = opt.direct_ops / threads_u64;
-			const uint64_t remainder = opt.direct_ops % threads_u64;
-			for (idx_t tid = 0; tid < opt.threads; tid++) {
-				const uint64_t my_iters = base + (static_cast<uint64_t>(tid) < remainder ? 1 : 0);
-				if (my_iters == 0) {
-					continue;
-				}
-				workers.emplace_back([&ctx, tid, my_iters]() {
-					DirectWorker worker(ctx, tid, my_iters);
-					worker.Run();
-				});
-			}
-		} catch (const std::exception &ex) {
-			spawn_error = ex.what();
-		}
-		for (auto &worker : workers) {
-			if (worker.joinable()) {
-				worker.join();
-			}
-		}
-		DrainDirectBags(ctx);
-		const auto end = Clock::now();
-		out.elapsed_ms = ElapsedMs(start, end);
-		out.ops = ctx.ops.load(std::memory_order_relaxed);
-		if (!spawn_error.empty()) {
-			out.failed = true;
-			out.error = "failed to spawn direct worker: " + spawn_error;
-		} else if (ctx.failed.load(std::memory_order_relaxed)) {
-			out.failed = true;
-			out.error = ctx.GetError();
-		}
-	} catch (const std::exception &ex) {
-		out.failed = true;
-		out.error = ex.what();
-	}
-	return out;
 }
 
 //===--------------------------------------------------------------------===//
@@ -1923,9 +1416,6 @@ struct ModeResult {
 	std::string error;
 
 	double elapsed_ms = 0;
-	uint64_t ops = 0;
-	double ops_per_sec = 0;
-	double ns_per_op = 0;
 	uint64_t queries = 0;
 	double queries_per_sec = 0;
 
@@ -1933,12 +1423,6 @@ struct ModeResult {
 	uint64_t rss_peak_bytes = 0;
 	uint64_t logical_used_bytes = 0;
 	uint64_t logical_max_bytes = 0;
-
-	bool ran_direct = false;
-	double direct_elapsed_ms = 0;
-	uint64_t direct_ops = 0;
-	double direct_ops_per_sec = 0;
-	double direct_ns_per_op = 0;
 
 	bool ran_sql = false;
 	double sql_elapsed_ms = 0;
@@ -1973,8 +1457,7 @@ ModeResult RunMode(const std::string &mode_name, const BenchOptions &opt, const 
 	res.workload = opt.workloads.label;
 	res.threads = opt.threads;
 
-	const bool enable_umbra = (mode_name == "umbra" || mode_name == "umbra-no-fallback");
-	const bool fallback = (mode_name != "umbra-no-fallback");
+	const bool enable_umbra = mode_name == "umbra";
 
 	auto mode_start = Clock::now();
 	bool timing_started = false;
@@ -1989,10 +1472,17 @@ ModeResult RunMode(const std::string &mode_name, const BenchOptions &opt, const 
 		DBConfig config;
 		config.options.enable_umbra_buffer_allocator = enable_umbra;
 		config.options.umbra_buffer_allocator_memory = static_cast<idx_t>(opt.arena_size);
-		config.options.umbra_buffer_allocator_fallback = fallback;
-		config.options.umbra_buffer_allocator_page_size = static_cast<idx_t>(opt.page_size);
+		config.options.umbra_buffer_allocator_memory_percent = opt.arena_percent;
+		config.options.enable_umbra_buffer_allocator_tracking = enable_umbra && opt.tracking_stats;
 		if (opt.has_max_memory) {
 			config.options.maximum_memory = static_cast<idx_t>(opt.max_memory);
+		}
+		if (!opt.temp_directory.empty()) {
+			config.options.temporary_directory = opt.temp_directory;
+			config.options.use_temporary_directory = true;
+		}
+		if (opt.has_max_temp_size) {
+			config.options.maximum_swap_space = static_cast<idx_t>(opt.max_temp_size);
 		}
 		if (!opt.extension_directory.empty()) {
 			config.SetOptionByName("extension_directory", Value(opt.extension_directory));
@@ -2007,19 +1497,6 @@ ModeResult RunMode(const std::string &mode_name, const BenchOptions &opt, const 
 		mode_start = Clock::now();
 		timing_started = true;
 
-		if (opt.workloads.direct) {
-			res.ran_direct = true;
-			auto out = RunDirectWorkload(*db.instance, opt);
-			res.direct_elapsed_ms = out.elapsed_ms;
-			res.direct_ops = out.ops;
-			if (out.elapsed_ms > 0 && out.ops > 0) {
-				res.direct_ops_per_sec = static_cast<double>(out.ops) / (out.elapsed_ms / 1000.0);
-				res.direct_ns_per_op = (out.elapsed_ms * 1e6) / static_cast<double>(out.ops);
-			}
-			if (out.failed) {
-				record_error("direct: " + out.error);
-			}
-		}
 		if (opt.workloads.sql) {
 			res.ran_sql = true;
 			auto out = RunSqlWorkload(con, opt, sql_exp);
@@ -2090,9 +1567,6 @@ ModeResult RunMode(const std::string &mode_name, const BenchOptions &opt, const 
 	const auto mode_end = Clock::now();
 	res.elapsed_ms = timing_started ? ElapsedMs(mode_start, mode_end) : 0.0;
 
-	res.ops = res.direct_ops;
-	res.ops_per_sec = res.direct_ops_per_sec;
-	res.ns_per_op = res.direct_ns_per_op;
 	res.queries = res.sql_queries + res.tpch_queries;
 	for (const auto &out : res.bench_outcomes) {
 		res.queries += out.queries;
@@ -2161,12 +1635,14 @@ void PrintBenchOutcome(const BenchOutcome &out) {
 	};
 	print_delta("arena_requests", a.arena_requests, b.arena_requests);
 	print_delta("arena_requested_bytes", a.arena_requested_bytes, b.arena_requested_bytes);
-	print_delta("arena_allocated_bytes", a.arena_allocated_bytes, b.arena_allocated_bytes);
 	print_delta("arena_failures", a.arena_failures, b.arena_failures);
-	print_delta("fallback_requests", a.fallback_requests, b.fallback_requests);
-	print_delta("fallback_bytes", a.fallback_bytes, b.fallback_bytes);
+	print_delta("budget_charged_bytes", a.budget_charged_bytes, b.budget_charged_bytes);
+	print_delta("budget_failures", a.budget_failures, b.budget_failures);
 	print_delta("reallocations", a.reallocations, b.reallocations);
 	print_delta("reallocation_bytes_copied", a.reallocation_bytes_copied, b.reallocation_bytes_copied);
+	print_delta("query_regions_created", a.query_regions_created, b.query_regions_created);
+	print_delta("query_regions_retired", a.query_regions_retired, b.query_regions_retired);
+	print_delta("query_regions_deferred", a.query_regions_deferred, b.query_regions_deferred);
 	print_delta("buffer_allocation_requests", a.buffer_allocation_requests, b.buffer_allocation_requests);
 	print_delta("buffer_allocation_failures", a.buffer_allocation_failures, b.buffer_allocation_failures);
 	print_delta("buffer_requested_bytes", a.buffer_requested_bytes, b.buffer_requested_bytes);
@@ -2176,43 +1652,13 @@ void PrintBenchOutcome(const BenchOutcome &out) {
 	print_delta("buffer_splits", a.buffer_splits, b.buffer_splits);
 	print_delta("buffer_merges", a.buffer_merges, b.buffer_merges);
 	print_delta("buffer_lock_contentions", a.buffer_lock_contentions, b.buffer_lock_contentions);
-	print_delta("region_allocation_requests", a.region_allocation_requests, b.region_allocation_requests);
-	print_delta("region_allocation_failures", a.region_allocation_failures, b.region_allocation_failures);
-	print_delta("region_requested_bytes", a.region_requested_bytes, b.region_requested_bytes);
-	print_delta("region_returned_bytes", a.region_returned_bytes, b.region_returned_bytes);
-	print_delta("region_deallocation_requests", a.region_deallocation_requests, b.region_deallocation_requests);
-	print_delta("region_deallocated_bytes", a.region_deallocated_bytes, b.region_deallocated_bytes);
-	print_delta("region_small_allocations", a.region_small_allocations, b.region_small_allocations);
-	print_delta("region_large_allocations", a.region_large_allocations, b.region_large_allocations);
-	print_delta("region_local_free_list_hits", a.region_local_free_list_hits, b.region_local_free_list_hits);
-	print_delta("region_local_range_cache_hits", a.region_local_range_cache_hits, b.region_local_range_cache_hits);
-	print_delta("region_slow_path_allocations", a.region_slow_path_allocations, b.region_slow_path_allocations);
-	print_delta("region_slow_path_deallocations", a.region_slow_path_deallocations, b.region_slow_path_deallocations);
-	print_delta("region_refills", a.region_refills, b.region_refills);
-	print_delta("region_refill_bytes", a.region_refill_bytes, b.region_refill_bytes);
-	print_delta("region_refill_failures", a.region_refill_failures, b.region_refill_failures);
-	print_delta("region_upstream_failures", a.region_upstream_failures, b.region_upstream_failures);
 	PrintKeyU64(key("_query_arena_high_water_bytes").c_str(), b.arena_high_water_bytes);
 	PrintKeyU64(key("_query_buffer_high_water_bytes").c_str(), b.buffer_high_water_bytes);
 	PrintKeyU64(key("_query_buffer_current_allocated_bytes").c_str(), b.buffer_current_allocated_bytes);
-	PrintKeyU64(key("_query_region_chunk_bytes_current").c_str(), b.region_chunk_bytes_current);
-	PrintKeyU64(key("_query_region_chunk_bytes_high_water").c_str(), b.region_chunk_bytes_high_water);
-	for (int bucket = 1; bucket <= 64; bucket++) {
-		const uint64_t dv = delta(a.request_histogram[bucket], b.request_histogram[bucket]);
-		if (dv != 0) {
-			const std::string hk = key("_query_histogram_" + std::to_string(bucket));
-			PrintKeyU64(hk.c_str(), dv);
-		}
-	}
 }
 
 void PrintModeResult(const ModeResult &res) {
 	const auto &s = res.stats;
-	const double fallback_ratio_requests =
-	    s.arena_requests ? static_cast<double>(s.fallback_requests) / static_cast<double>(s.arena_requests) : 0.0;
-	const double fallback_ratio_bytes =
-	    s.arena_requested_bytes ? static_cast<double>(s.fallback_bytes) / static_cast<double>(s.arena_requested_bytes)
-	                            : 0.0;
 
 	std::cout << "=== MODE " << res.mode << " ===\n";
 	PrintKey("mode", res.mode);
@@ -2224,9 +1670,6 @@ void PrintModeResult(const ModeResult &res) {
 		PrintKey("error", SanitizeOneLine(res.error));
 	}
 	PrintKeyDouble("elapsed_ms", res.elapsed_ms);
-	PrintKeyU64("ops", res.ops);
-	PrintKeyDouble("ops_per_sec", res.ops_per_sec);
-	PrintKeyDouble("ns_per_op", res.ns_per_op);
 	PrintKeyU64("queries", res.queries);
 	PrintKeyDouble("queries_per_sec", res.queries_per_sec);
 	PrintKeyU64("rss_bytes", res.rss_bytes);
@@ -2235,11 +1678,6 @@ void PrintModeResult(const ModeResult &res) {
 	PrintKeyU64("logical_max_bytes", res.logical_max_bytes);
 
 	// Per-workload breakdown.
-	PrintKeyU64("ran_direct", res.ran_direct ? 1 : 0);
-	PrintKeyDouble("direct_elapsed_ms", res.direct_elapsed_ms);
-	PrintKeyU64("direct_ops", res.direct_ops);
-	PrintKeyDouble("direct_ops_per_sec", res.direct_ops_per_sec);
-	PrintKeyDouble("direct_ns_per_op", res.direct_ns_per_op);
 	PrintKeyU64("ran_sql", res.ran_sql ? 1 : 0);
 	PrintKeyDouble("sql_elapsed_ms", res.sql_elapsed_ms);
 	PrintKeyDouble("sql_setup_ms", res.sql_setup_ms);
@@ -2273,43 +1711,22 @@ void PrintModeResult(const ModeResult &res) {
 	}
 
 	// Umbra integration statistics.
-	PrintKeyU64("fallback_requests", s.fallback_requests);
-	PrintKeyU64("fallback_bytes", s.fallback_bytes);
-	PrintKeyDouble("fallback_ratio_requests", fallback_ratio_requests);
-	PrintKeyDouble("fallback_ratio_bytes", fallback_ratio_bytes);
-	PrintKeyU64("arena_requests", s.arena_requests);
-	PrintKeyU64("arena_failures", s.arena_failures);
-	PrintKeyU64("buffer_high_water_bytes", s.buffer_high_water_bytes);
-	PrintKeyU64("arena_high_water_bytes", s.arena_high_water_bytes);
-	PrintKeyU64("buffer_splits", s.buffer_splits);
-	PrintKeyU64("buffer_merges", s.buffer_merges);
-	PrintKeyU64("buffer_lock_contentions", s.buffer_lock_contentions);
-	PrintKeyU64("region_small_allocations", s.region_small_allocations);
-	PrintKeyU64("region_large_allocations", s.region_large_allocations);
-	PrintKeyU64("region_refills", s.region_refills);
-	PrintKeyU64("fallback_reason_too_large", s.fallback_reason_too_large);
-	PrintKeyU64("fallback_reason_exhausted", s.fallback_reason_exhausted);
-	PrintKeyU64("fallback_reason_unavailable", s.fallback_reason_unavailable);
-	for (int bucket = 1; bucket <= 64; bucket++) {
-		if (s.request_histogram[bucket] != 0) {
-			const std::string key = "histogram_" + std::to_string(bucket);
-			PrintKeyU64(key.c_str(), s.request_histogram[bucket]);
-		}
-	}
-
-	// Remaining umbra statistics.
-	PrintKeyU64("fallback_enabled", s.fallback_enabled ? 1 : 0);
 	PrintKeyU64("arena_initialized", s.arena_initialized ? 1 : 0);
 	PrintKeyU64("configured_arena_memory", static_cast<uint64_t>(s.configured_arena_memory));
 	PrintKeyU64("page_size", static_cast<uint64_t>(s.page_size));
 	PrintKeyU64("arena_size", s.arena_size);
 	PrintKeyU64("arena_used_bytes", s.arena_used_bytes);
+	PrintKeyU64("arena_high_water_bytes", s.arena_high_water_bytes);
+	PrintKeyU64("budget_charged_bytes", s.budget_charged_bytes);
+	PrintKeyU64("budget_failures", s.budget_failures);
+	PrintKeyU64("arena_requests", s.arena_requests);
 	PrintKeyU64("arena_requested_bytes", s.arena_requested_bytes);
-	PrintKeyU64("arena_allocated_bytes", s.arena_allocated_bytes);
-	PrintKeyU64("fallback_disabled_failures", s.fallback_disabled_failures);
+	PrintKeyU64("arena_failures", s.arena_failures);
 	PrintKeyU64("reallocations", s.reallocations);
 	PrintKeyU64("reallocation_bytes_copied", s.reallocation_bytes_copied);
-	PrintKeyU64("fallback_reallocations", s.fallback_reallocations);
+	PrintKeyU64("query_regions_created", s.query_regions_created);
+	PrintKeyU64("query_regions_retired", s.query_regions_retired);
+	PrintKeyU64("query_regions_deferred", s.query_regions_deferred);
 	PrintKeyU64("buffer_allocation_requests", s.buffer_allocation_requests);
 	PrintKeyU64("buffer_allocation_failures", s.buffer_allocation_failures);
 	PrintKeyU64("buffer_requested_bytes", s.buffer_requested_bytes);
@@ -2317,30 +1734,18 @@ void PrintModeResult(const ModeResult &res) {
 	PrintKeyU64("buffer_deallocation_requests", s.buffer_deallocation_requests);
 	PrintKeyU64("buffer_deallocated_bytes", s.buffer_deallocated_bytes);
 	PrintKeyU64("buffer_current_allocated_bytes", s.buffer_current_allocated_bytes);
-	PrintKeyU64("region_allocation_requests", s.region_allocation_requests);
-	PrintKeyU64("region_allocation_failures", s.region_allocation_failures);
-	PrintKeyU64("region_requested_bytes", s.region_requested_bytes);
-	PrintKeyU64("region_returned_bytes", s.region_returned_bytes);
-	PrintKeyU64("region_deallocation_requests", s.region_deallocation_requests);
-	PrintKeyU64("region_deallocated_bytes", s.region_deallocated_bytes);
-	PrintKeyU64("region_local_free_list_hits", s.region_local_free_list_hits);
-	PrintKeyU64("region_local_range_cache_hits", s.region_local_range_cache_hits);
-	PrintKeyU64("region_slow_path_allocations", s.region_slow_path_allocations);
-	PrintKeyU64("region_slow_path_deallocations", s.region_slow_path_deallocations);
-	PrintKeyU64("region_refill_bytes", s.region_refill_bytes);
-	PrintKeyU64("region_refill_failures", s.region_refill_failures);
-	PrintKeyU64("region_upstream_failures", s.region_upstream_failures);
-	PrintKeyU64("region_chunk_bytes_current", s.region_chunk_bytes_current);
-	PrintKeyU64("region_chunk_bytes_high_water", s.region_chunk_bytes_high_water);
+	PrintKeyU64("buffer_high_water_bytes", s.buffer_high_water_bytes);
+	PrintKeyU64("buffer_splits", s.buffer_splits);
+	PrintKeyU64("buffer_merges", s.buffer_merges);
+	PrintKeyU64("buffer_lock_contentions", s.buffer_lock_contentions);
 
 	std::ostringstream summary;
 	summary << std::fixed << std::setprecision(3);
 	summary << "summary: " << res.mode << " status=" << (res.failed ? "failed" : "ok")
-	        << " elapsed_ms=" << res.elapsed_ms << " ops=" << res.ops << " ops_per_sec=" << res.ops_per_sec
-	        << " queries=" << res.queries << " queries_per_sec=" << res.queries_per_sec
-	        << " fallback_requests=" << s.fallback_requests << " fallback_bytes=" << s.fallback_bytes
-	        << " fallback_ratio_bytes=" << fallback_ratio_bytes
-	        << " arena_high_water_bytes=" << s.arena_high_water_bytes << " rss_peak_bytes=" << res.rss_peak_bytes;
+	        << " elapsed_ms=" << res.elapsed_ms << " queries=" << res.queries
+	        << " queries_per_sec=" << res.queries_per_sec
+	        << " arena_high_water_bytes=" << s.arena_high_water_bytes << " budget_failures=" << s.budget_failures
+	        << " rss_peak_bytes=" << res.rss_peak_bytes;
 	if (res.failed) {
 		summary << " error=" << SanitizeOneLine(res.error);
 	}
@@ -2349,17 +1754,13 @@ void PrintModeResult(const ModeResult &res) {
 
 void PrintSummaryResult(const ModeResult &res) {
 	const auto &s = res.stats;
-	const double fallback_ratio_bytes =
-	    s.arena_requested_bytes ? static_cast<double>(s.fallback_bytes) / static_cast<double>(s.arena_requested_bytes)
-	                            : 0.0;
 	std::ostringstream summary;
 	summary << std::fixed << std::setprecision(3);
 	summary << "summary: " << res.mode << " status=" << (res.failed ? "failed" : "ok")
-	        << " elapsed_ms=" << res.elapsed_ms << " ops=" << res.ops << " ops_per_sec=" << res.ops_per_sec
-	        << " ns_per_op=" << res.ns_per_op << " queries=" << res.queries
-	        << " queries_per_sec=" << res.queries_per_sec << " fallback_requests=" << s.fallback_requests
-	        << " fallback_bytes=" << s.fallback_bytes << " fallback_ratio_bytes=" << fallback_ratio_bytes
-	        << " arena_high_water_bytes=" << s.arena_high_water_bytes << " rss_peak_bytes=" << res.rss_peak_bytes;
+	        << " elapsed_ms=" << res.elapsed_ms << " queries=" << res.queries
+	        << " queries_per_sec=" << res.queries_per_sec
+	        << " arena_high_water_bytes=" << s.arena_high_water_bytes << " budget_failures=" << s.budget_failures
+	        << " rss_peak_bytes=" << res.rss_peak_bytes;
 	if (res.failed) {
 		summary << " error=" << SanitizeOneLine(res.error);
 	}
@@ -2379,10 +1780,6 @@ int main(int argc, char **argv) {
 
 	BenchOptions opt;
 	std::string err;
-	if (!ApplyEnv(opt, err)) {
-		std::cerr << "error: " << err << "\n";
-		return 2;
-	}
 	if (!ApplyCli(argc, argv, opt, err)) {
 		std::cerr << "error: " << err << "\n";
 		return 2;
@@ -2396,14 +1793,19 @@ int main(int argc, char **argv) {
 	std::cout << "config: modes=" << Join(opt.modes, ",") << " workload=" << opt.workloads.label
 	          << " threads=" << static_cast<uint64_t>(opt.threads)
 	          << " arena_size=" << (opt.arena_size == 0 ? std::string("auto") : std::to_string(opt.arena_size))
-	          << " page_size=" << opt.page_size << " direct_ops=" << opt.direct_ops
 	          << " sql_iterations=" << opt.sql_iterations << " tpch_sf=" << FormatDouble(opt.tpch_sf)
 	          << " tpch_iterations=" << opt.tpch_iterations
 	          << " queries=" << (opt.queries.specified ? (opt.queries.all ? std::string("all") : JoinQueryList(opt.queries.list)) : std::string("default"))
 	          << " tpcds_sf=" << FormatDouble(opt.tpcds_sf)
 	          << " bench_iterations=" << opt.bench_iterations << " data_dir=" << opt.data_dir
 	          << " max_memory=" << (opt.has_max_memory ? std::to_string(opt.max_memory) : std::string("default"))
-	          << "\n";
+	          << " arena_percent=" << FormatDouble(opt.arena_percent)
+	          << " temp_dir=" << (opt.temp_directory.empty() ? std::string("none") : opt.temp_directory)
+	          << " max_temp_size=" << (opt.has_max_temp_size ? std::to_string(opt.max_temp_size) : std::string("default"))
+	          << " extension_directory="
+	          << (opt.extension_directory.empty() ? std::string("default") : opt.extension_directory)
+	          << " allow_unsigned_extensions=" << (opt.allow_unsigned_extensions ? 1 : 0)
+	          << " tracking_stats=" << (opt.tracking_stats ? 1 : 0) << "\n";
 
 	SqlExpectations sql_exp;
 	if (opt.workloads.sql) {

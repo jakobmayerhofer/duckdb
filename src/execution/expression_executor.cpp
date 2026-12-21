@@ -91,6 +91,9 @@ optional_ptr<ClientContext> ExpressionExecutor::TryGetClientContext() {
 }
 
 Allocator &ExpressionExecutor::GetAllocator() {
+	if (auto client_context = context.TryGetClientContext()) {
+		return Allocator::Get(*client_context);
+	}
 	return Allocator::Get(context.GetDatabase());
 }
 

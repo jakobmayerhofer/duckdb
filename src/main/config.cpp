@@ -943,8 +943,8 @@ bool DBConfigOptions::operator==(const DBConfigOptions &other) const {
 	       other.configuration_env == configuration_env &&
 	       other.enable_umbra_buffer_allocator == enable_umbra_buffer_allocator &&
 	       other.umbra_buffer_allocator_memory == umbra_buffer_allocator_memory &&
-	       other.umbra_buffer_allocator_fallback == umbra_buffer_allocator_fallback &&
-	       other.umbra_buffer_allocator_page_size == umbra_buffer_allocator_page_size;
+	       other.umbra_buffer_allocator_memory_percent == umbra_buffer_allocator_memory_percent &&
+	       other.enable_umbra_buffer_allocator_tracking == enable_umbra_buffer_allocator_tracking;
 }
 
 bool DBConfig::operator==(const DBConfig &other) {

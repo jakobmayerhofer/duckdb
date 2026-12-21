@@ -122,7 +122,14 @@ string StringDecompressFunctionName() {
 
 struct StringDecompressLocalState : public FunctionLocalState {
 public:
-	explicit StringDecompressLocalState(Context &context) : allocator(Allocator::Get(context.GetDatabase())) {
+	explicit StringDecompressLocalState(Context &context) : allocator(GetAllocatorFor(context)) {
+	}
+
+	static Allocator &GetAllocatorFor(Context &context) {
+		if (auto client_context = context.TryGetClientContext()) {
+			return Allocator::Get(*client_context);
+		}
+		return Allocator::Get(context.GetDatabase());
 	}
 
 	static unique_ptr<FunctionLocalState> Init(ExpressionState &state, const BoundFunctionExpression &expr,

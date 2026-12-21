@@ -27,7 +27,8 @@ public:
 
 	//! bufferSize is rounded up to a multiple of pageSize. If the arena memory cannot be
 	//! obtained the buffer stays uninitialized and all allocations fail cleanly.
-	explicit MemoryBuffer(uint64_t bufferSize, uint64_t pageSize = defaultPageSize);
+	//! trackStats controls whether hot-path statistics are recorded.
+	explicit MemoryBuffer(uint64_t bufferSize, uint64_t pageSize = defaultPageSize, bool trackStats = true);
 	~MemoryBuffer() override;
 
 	MemoryBuffer(const MemoryBuffer &) = delete;
@@ -147,6 +148,8 @@ private:
 	uint64_t max_block_size_ = 0;
 	//! Single lock protecting allocation state.
 	mutable std::mutex mutex_;
+	//! Whether hot-path statistics are enabled.
+	bool track_stats_ = true;
 	//! Counters protected by mutex_.
 	MemoryBufferStats stats_ {};
 	//! Contention counter updated before acquiring the lock.

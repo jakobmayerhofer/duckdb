@@ -1,77 +1,177 @@
 #include "duckdb/storage/umbra_buffer_allocator.hpp"
 
+#include "duckdb/common/allocator.hpp"
+#include "duckdb/main/context.hpp"
+#include "duckdb/storage/standard_buffer_manager.hpp"
+#include "umbra_allocator/memory_buffer.hpp"
 #include "umbra_allocator/memory_region.hpp"
-#include "umbra_allocator/sharded_memory_buffer.hpp"
+#include "umbra_allocator/memory_source.hpp"
 
-#include <array>
-#include <cstddef>
+#include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
+#include <utility>
+#include <vector>
 
 namespace duckdb {
 
 namespace {
 
-constexpr std::size_t backingStatShardCount = 64;
-std::atomic<uint32_t> nextBackingStatShard {0};
+//! Lazy page budget wrapper over the single database MemoryBuffer. Each base page is charged
+//! against DuckDB's total budget the first time it is handed out and remains charged until the
+//! arena is destroyed (MemoryBuffer never returns pages to the OS).
+class BudgetedMemorySource final : public umbra_allocator::MemorySource {
+public:
+	using ReserveBudgetFunction = UmbraBufferAllocatorBacking::ReserveBudgetFunction;
 
-inline uint32_t GetBackingStatShard() noexcept {
-	static thread_local uint32_t shard =
-	    nextBackingStatShard.fetch_add(1, std::memory_order_relaxed) % backingStatShardCount;
-	return shard;
-}
-
-unsigned BitWidth(uint64_t value) {
-	unsigned width = 0;
-	while (value) {
-		++width;
-		value >>= 1;
+	BudgetedMemorySource(umbra_allocator::MemoryBuffer &arena_p, ReserveBudgetFunction reserve_p,
+	                     std::atomic<uint64_t> &failures_p, std::atomic<uint64_t> &charged_p)
+	    : arena(arena_p), reserve(std::move(reserve_p)), failures(failures_p), charged(charged_p) {
+		const auto range = arena.getMemoryRange();
+		base = reinterpret_cast<uintptr_t>(range.first);
+		page_size = arena.getPageSize();
+		total_pages = arena.getPageCount();
+		charged_bits.assign((total_pages + 63) / 64, 0);
 	}
-	return width;
-}
+
+	std::pair<void *, uintptr_t> allocateFlexible(uintptr_t minSize, uintptr_t desiredSize,
+	                                              AllocationFlags flags = DefaultAllocation) override {
+		auto result = arena.allocateFlexible(minSize, desiredSize, flags);
+		if (!result.first) {
+			return result;
+		}
+		try {
+			if (!Charge(result.first, result.second)) {
+				arena.deallocate(result.first, result.second);
+				return {nullptr, 0};
+			}
+		} catch (...) {
+			arena.deallocate(result.first, result.second);
+			throw;
+		}
+		return result;
+	}
+
+	void deallocate(void *ptr, uintptr_t size) noexcept override {
+		arena.deallocate(ptr, size);
+	}
+
+	std::pair<void *, uintptr_t> allocatePageAligned(uintptr_t size,
+	                                                 AllocationFlags flags = DefaultAllocation) override {
+		auto result = arena.allocatePageAligned(size, flags);
+		if (!result.first) {
+			return result;
+		}
+		try {
+			if (!Charge(result.first, result.second)) {
+				arena.deallocatePageAligned(result.first, result.second);
+				return {nullptr, 0};
+			}
+		} catch (...) {
+			arena.deallocatePageAligned(result.first, result.second);
+			throw;
+		}
+		return result;
+	}
+
+	void deallocatePageAligned(void *ptr, uintptr_t size) noexcept override {
+		arena.deallocatePageAligned(ptr, size);
+	}
+
+private:
+	bool Charge(void *ptr, uintptr_t size) {
+		if (!ptr || !size || page_size == 0 || total_pages == 0) {
+			return true;
+		}
+		const uintptr_t address = reinterpret_cast<uintptr_t>(ptr);
+		if (address < base) {
+			return true;
+		}
+		const uint64_t first_page = (address - base) / page_size;
+		if (first_page >= total_pages) {
+			return true;
+		}
+		uint64_t pages = (static_cast<uint64_t>(size) + page_size - 1) / page_size;
+		if (pages > total_pages - first_page) {
+			pages = total_pages - first_page;
+		}
+		uint64_t new_pages = 0;
+		{
+			std::lock_guard<std::mutex> lock(bits_mutex);
+			for (uint64_t page = first_page; page < first_page + pages; page++) {
+				if ((charged_bits[page >> 6] & (uint64_t {1} << (page & 63))) == 0) {
+					new_pages++;
+				}
+			}
+		}
+		if (new_pages == 0) {
+			return true;
+		}
+		const idx_t bytes = static_cast<idx_t>(new_pages * page_size);
+		if (reserve && !reserve(bytes)) {
+			failures.fetch_add(1, std::memory_order_relaxed);
+			return false;
+		}
+		{
+			std::lock_guard<std::mutex> lock(bits_mutex);
+			for (uint64_t page = first_page; page < first_page + pages; page++) {
+				charged_bits[page >> 6] |= uint64_t {1} << (page & 63);
+			}
+		}
+		charged.fetch_add(static_cast<uint64_t>(bytes), std::memory_order_relaxed);
+		return true;
+	}
+
+	umbra_allocator::MemoryBuffer &arena;
+	ReserveBudgetFunction reserve;
+	std::atomic<uint64_t> &failures;
+	std::atomic<uint64_t> &charged;
+	uintptr_t base = 0;
+	uint64_t page_size = 0;
+	uint64_t total_pages = 0;
+	std::mutex bits_mutex;
+	std::vector<uint64_t> charged_bits;
+};
 
 } // namespace
 
+//===--------------------------------------------------------------------===//
+// UmbraBufferAllocatorBacking
+//===--------------------------------------------------------------------===//
+
 struct UmbraBufferAllocatorBacking::Impl {
-	std::mutex init_mutex;
+	mutable std::mutex init_mutex;
 	//! 0 = uninitialized, 1 = ready, 2 = initialization failed
-	std::atomic<int> state {0};
-	//! Declaration order matters: region is destroyed before buffer.
-	std::unique_ptr<umbra_allocator::ShardedMemoryBuffer> buffer;
-	std::unique_ptr<umbra_allocator::MovableMemoryRegion> region;
-	uint64_t arena_size = 0;
+	mutable std::atomic<int> state {0};
+	//! Declaration order matters: budget_source is destroyed before buffer.
+	std::unique_ptr<umbra_allocator::MemoryBuffer> buffer;
+	std::unique_ptr<BudgetedMemorySource> budget_source;
+	idx_t configured_arena_memory = 0;
+	ReserveBudgetFunction reserve_budget;
+	bool track_stats = true;
 
-	struct StatShard {
-		alignas(64) std::atomic<uint64_t> arena_requests {0};
-		std::atomic<uint64_t> arena_requested_bytes {0};
-		std::atomic<uint64_t> arena_allocated_bytes {0};
-		std::atomic<uint64_t> arena_failures {0};
-		std::atomic<uint64_t> fallback_requests {0};
-		std::atomic<uint64_t> fallback_bytes {0};
-		std::atomic<uint64_t> fallback_disabled_failures {0};
-		std::atomic<uint64_t> fallback_reason_too_large {0};
-		std::atomic<uint64_t> fallback_reason_exhausted {0};
-		std::atomic<uint64_t> fallback_reason_unavailable {0};
-		std::atomic<uint64_t> reallocations {0};
-		std::atomic<uint64_t> reallocation_bytes_copied {0};
-		std::atomic<uint64_t> fallback_reallocations {0};
-		std::array<std::atomic<uint64_t>, 65> request_histogram {};
+	std::atomic<uint64_t> budget_charged_bytes {0};
+	std::atomic<uint64_t> budget_failures {0};
+	std::atomic<uint64_t> arena_requests {0};
+	std::atomic<uint64_t> arena_requested_bytes {0};
+	std::atomic<uint64_t> arena_failures {0};
+	std::atomic<uint64_t> reallocations {0};
+	std::atomic<uint64_t> reallocation_bytes_copied {0};
+	std::atomic<uint64_t> query_regions_created {0};
+	std::atomic<uint64_t> query_regions_retired {0};
+	std::atomic<uint64_t> query_regions_deferred {0};
 
-		StatShard() {
-			for (auto &bucket : request_histogram) {
-				bucket.store(0, std::memory_order_relaxed);
-			}
-		}
-	};
-	std::array<StatShard, backingStatShardCount> stat_shards {};
-
-	StatShard &Stats() noexcept {
-		return stat_shards[GetBackingStatShard()];
+	explicit Impl(idx_t arena_memory_p, ReserveBudgetFunction reserve_p, bool track_stats_p)
+	    : configured_arena_memory(arena_memory_p), reserve_budget(std::move(reserve_p)),
+	      track_stats(track_stats_p) {
 	}
 
-	bool EnsureInitialized(idx_t arena_memory, idx_t page_size) {
+	bool EnsureInitialized() {
 		int current = state.load(std::memory_order_acquire);
 		if (current == 1) {
 			return true;
@@ -87,160 +187,106 @@ struct UmbraBufferAllocatorBacking::Impl {
 		if (current == 2) {
 			return false;
 		}
-		auto new_buffer = std::make_unique<umbra_allocator::ShardedMemoryBuffer>(static_cast<uint64_t>(arena_memory),
-		                                                                         static_cast<uint64_t>(page_size));
+		if (configured_arena_memory == 0 ||
+		    configured_arena_memory > static_cast<idx_t>(std::numeric_limits<uint64_t>::max())) {
+			state.store(2, std::memory_order_release);
+			return false;
+		}
+		auto new_buffer = std::make_unique<umbra_allocator::MemoryBuffer>(
+		    static_cast<uint64_t>(configured_arena_memory), umbra_allocator::MemoryBuffer::defaultPageSize,
+		    track_stats);
 		if (!new_buffer->isInitialized()) {
 			state.store(2, std::memory_order_release);
 			return false;
 		}
-		auto new_region = std::make_unique<umbra_allocator::MovableMemoryRegion>(new_buffer.get());
-		arena_size = new_buffer->getBufferSize();
-		region = std::move(new_region);
 		buffer = std::move(new_buffer);
+		budget_source = std::make_unique<BudgetedMemorySource>(*buffer, reserve_budget, budget_failures,
+		                                                       budget_charged_bytes);
 		state.store(1, std::memory_order_release);
 		return true;
 	}
 };
 
-UmbraBufferAllocatorBacking::UmbraBufferAllocatorBacking(idx_t configured_arena_memory_p, bool fallback_enabled_p,
-                                                         idx_t page_size_p)
-    : impl_(new Impl()), configured_arena_memory(configured_arena_memory_p), fallback_enabled(fallback_enabled_p),
-      configured_page_size(page_size_p) {
+UmbraBufferAllocatorBacking::UmbraBufferAllocatorBacking(idx_t configured_arena_memory,
+                                                         ReserveBudgetFunction reserve_budget,
+                                                         bool track_stats)
+    : impl_(new Impl(configured_arena_memory, std::move(reserve_budget), track_stats)) {
 }
 
 UmbraBufferAllocatorBacking::~UmbraBufferAllocatorBacking() = default;
 
-void *UmbraBufferAllocatorBacking::TryAllocateArena(idx_t size, UmbraFallbackReason &reason) {
-	reason = UmbraFallbackReason::NONE;
-	if (!impl_) {
-		reason = UmbraFallbackReason::ARENA_UNAVAILABLE;
+bool UmbraBufferAllocatorBacking::EnsureInitialized() const {
+	return impl_ && impl_->EnsureInitialized();
+}
+
+umbra_allocator::MemorySource *UmbraBufferAllocatorBacking::GetSource() {
+	if (!impl_ || !impl_->EnsureInitialized()) {
 		return nullptr;
 	}
-	auto &stats = impl_->Stats();
-	const unsigned bucket = BitWidth(static_cast<uint64_t>(size));
-	if (bucket < stats.request_histogram.size()) {
-		stats.request_histogram[bucket].fetch_add(1, std::memory_order_relaxed);
-	}
-	stats.arena_requests.fetch_add(1, std::memory_order_relaxed);
-	stats.arena_requested_bytes.fetch_add(static_cast<uint64_t>(size), std::memory_order_relaxed);
-
-	if (size == 0 || !impl_->EnsureInitialized(configured_arena_memory, configured_page_size)) {
-		stats.arena_failures.fetch_add(1, std::memory_order_relaxed);
-		reason = UmbraFallbackReason::ARENA_UNAVAILABLE;
-		return nullptr;
-	}
-
-	void *pointer = impl_->region->allocate(static_cast<uintptr_t>(size));
-	if (pointer) {
-		stats.arena_allocated_bytes.fetch_add(static_cast<uint64_t>(size), std::memory_order_relaxed);
-		return pointer;
-	}
-
-	stats.arena_failures.fetch_add(1, std::memory_order_relaxed);
-	if (static_cast<uint64_t>(size) > impl_->buffer->getMaximumBlockSize()) {
-		reason = UmbraFallbackReason::REQUEST_TOO_LARGE;
-	} else {
-		reason = UmbraFallbackReason::ARENA_EXHAUSTED;
-	}
-	return nullptr;
+	return impl_->budget_source.get();
 }
 
-void UmbraBufferAllocatorBacking::FreeArena(void *pointer, idx_t size) noexcept {
-	if (!impl_ || !pointer || !impl_->region) {
-		return;
-	}
-	impl_->region->deallocate(pointer, static_cast<uintptr_t>(size));
-}
-
-bool UmbraBufferAllocatorBacking::IsInArena(const void *pointer) const noexcept {
-	if (!impl_ || !pointer) {
+bool UmbraBufferAllocatorBacking::IsInArena(const void *ptr) const noexcept {
+	if (!impl_ || !ptr) {
 		return false;
 	}
-	if (impl_->state.load(std::memory_order_acquire) != 1) {
-		return false;
-	}
-	return impl_->buffer && impl_->buffer->contains(pointer);
+	return impl_->buffer && impl_->buffer->contains(ptr);
 }
 
-void UmbraBufferAllocatorBacking::RecordFallback(idx_t size, UmbraFallbackReason reason) noexcept {
-	if (!impl_) {
-		return;
-	}
-	auto &stats = impl_->Stats();
-	stats.fallback_requests.fetch_add(1, std::memory_order_relaxed);
-	stats.fallback_bytes.fetch_add(static_cast<uint64_t>(size), std::memory_order_relaxed);
-	switch (reason) {
-	case UmbraFallbackReason::REQUEST_TOO_LARGE:
-		stats.fallback_reason_too_large.fetch_add(1, std::memory_order_relaxed);
-		break;
-	case UmbraFallbackReason::ARENA_EXHAUSTED:
-		stats.fallback_reason_exhausted.fetch_add(1, std::memory_order_relaxed);
-		break;
-	case UmbraFallbackReason::ARENA_UNAVAILABLE:
-		stats.fallback_reason_unavailable.fetch_add(1, std::memory_order_relaxed);
-		break;
-	default:
-		break;
-	}
+bool UmbraBufferAllocatorBacking::IsTrackingEnabled() const noexcept {
+	return impl_ && impl_->track_stats;
 }
 
-void UmbraBufferAllocatorBacking::RecordFallbackDisabledFailure() noexcept {
-	if (!impl_) {
+void UmbraBufferAllocatorBacking::RecordRequest(idx_t size, bool success) noexcept {
+	if (!impl_ || !impl_->track_stats) {
 		return;
 	}
-	impl_->Stats().fallback_disabled_failures.fetch_add(1, std::memory_order_relaxed);
+	impl_->arena_requests.fetch_add(1, std::memory_order_relaxed);
+	impl_->arena_requested_bytes.fetch_add(static_cast<uint64_t>(size), std::memory_order_relaxed);
+	if (!success) {
+		impl_->arena_failures.fetch_add(1, std::memory_order_relaxed);
+	}
 }
 
 void UmbraBufferAllocatorBacking::RecordReallocation(idx_t copied_bytes) noexcept {
-	if (!impl_) {
+	if (!impl_ || !impl_->track_stats) {
 		return;
 	}
-	auto &stats = impl_->Stats();
-	stats.reallocations.fetch_add(1, std::memory_order_relaxed);
-	stats.reallocation_bytes_copied.fetch_add(static_cast<uint64_t>(copied_bytes), std::memory_order_relaxed);
+	impl_->reallocations.fetch_add(1, std::memory_order_relaxed);
+	impl_->reallocation_bytes_copied.fetch_add(static_cast<uint64_t>(copied_bytes), std::memory_order_relaxed);
 }
 
-void UmbraBufferAllocatorBacking::RecordFallbackReallocation() noexcept {
-	if (!impl_) {
+void UmbraBufferAllocatorBacking::RecordRegionCreated() noexcept {
+	if (impl_ && impl_->track_stats) {
+		impl_->query_regions_created.fetch_add(1, std::memory_order_relaxed);
+	}
+}
+
+void UmbraBufferAllocatorBacking::RecordRegionRetired(bool deferred) noexcept {
+	if (!impl_ || !impl_->track_stats) {
 		return;
 	}
-	impl_->Stats().fallback_reallocations.fetch_add(1, std::memory_order_relaxed);
+	impl_->query_regions_retired.fetch_add(1, std::memory_order_relaxed);
+	if (deferred) {
+		impl_->query_regions_deferred.fetch_add(1, std::memory_order_relaxed);
+	}
 }
 
 UmbraBufferAllocatorStats UmbraBufferAllocatorBacking::GetStats() const {
 	UmbraBufferAllocatorStats stats;
 	stats.enabled = true;
-	stats.fallback_enabled = fallback_enabled;
-	stats.configured_arena_memory = configured_arena_memory;
-	stats.page_size = configured_page_size;
 	if (!impl_) {
 		return stats;
 	}
-	for (const auto &shard : impl_->stat_shards) {
-		stats.arena_requests += shard.arena_requests.load(std::memory_order_relaxed);
-		stats.arena_requested_bytes += shard.arena_requested_bytes.load(std::memory_order_relaxed);
-		stats.arena_allocated_bytes += shard.arena_allocated_bytes.load(std::memory_order_relaxed);
-		stats.arena_failures += shard.arena_failures.load(std::memory_order_relaxed);
-		stats.fallback_requests += shard.fallback_requests.load(std::memory_order_relaxed);
-		stats.fallback_bytes += shard.fallback_bytes.load(std::memory_order_relaxed);
-		stats.fallback_disabled_failures += shard.fallback_disabled_failures.load(std::memory_order_relaxed);
-		stats.fallback_reason_too_large += shard.fallback_reason_too_large.load(std::memory_order_relaxed);
-		stats.fallback_reason_exhausted += shard.fallback_reason_exhausted.load(std::memory_order_relaxed);
-		stats.fallback_reason_unavailable += shard.fallback_reason_unavailable.load(std::memory_order_relaxed);
-		stats.reallocations += shard.reallocations.load(std::memory_order_relaxed);
-		stats.reallocation_bytes_copied += shard.reallocation_bytes_copied.load(std::memory_order_relaxed);
-		stats.fallback_reallocations += shard.fallback_reallocations.load(std::memory_order_relaxed);
-		for (size_t i = 0; i < shard.request_histogram.size(); i++) {
-			stats.request_histogram[i] += shard.request_histogram[i].load(std::memory_order_relaxed);
-		}
-	}
-
-	const int state = impl_->state.load(std::memory_order_acquire);
-	stats.arena_initialized = state == 1;
-	if (state == 1 && impl_->buffer && impl_->region) {
-		stats.page_size = static_cast<idx_t>(impl_->buffer->getPageSize());
-		stats.arena_size = impl_->arena_size;
+	stats.configured_arena_memory = impl_->configured_arena_memory;
+	stats.page_size = static_cast<idx_t>(umbra_allocator::MemoryBuffer::defaultPageSize);
+	const int current_state = impl_->state.load(std::memory_order_acquire);
+	stats.arena_initialized = current_state == 1;
+	if (impl_->buffer) {
 		const auto buffer_stats = impl_->buffer->getStats();
+		stats.arena_size = impl_->buffer->getBufferSize();
+		stats.arena_used_bytes = buffer_stats.current_allocated_bytes;
+		stats.arena_high_water_bytes = buffer_stats.high_water_bytes;
 		stats.buffer_allocation_requests = buffer_stats.allocation_requests;
 		stats.buffer_allocation_failures = buffer_stats.allocation_failures;
 		stats.buffer_requested_bytes = buffer_stats.requested_bytes;
@@ -252,30 +298,167 @@ UmbraBufferAllocatorStats UmbraBufferAllocatorBacking::GetStats() const {
 		stats.buffer_splits = buffer_stats.splits;
 		stats.buffer_merges = buffer_stats.merges;
 		stats.buffer_lock_contentions = buffer_stats.lock_contentions;
-		stats.arena_used_bytes = buffer_stats.current_allocated_bytes;
-		stats.arena_high_water_bytes = buffer_stats.high_water_bytes;
-
-		const auto region_stats = impl_->region->getStats();
-		stats.region_allocation_requests = region_stats.allocation_requests;
-		stats.region_allocation_failures = region_stats.allocation_failures;
-		stats.region_requested_bytes = region_stats.requested_bytes;
-		stats.region_returned_bytes = region_stats.returned_bytes;
-		stats.region_deallocation_requests = region_stats.deallocation_requests;
-		stats.region_deallocated_bytes = region_stats.deallocated_bytes;
-		stats.region_small_allocations = region_stats.small_allocations;
-		stats.region_large_allocations = region_stats.large_allocations;
-		stats.region_local_free_list_hits = region_stats.local_free_list_hits;
-		stats.region_local_range_cache_hits = region_stats.local_range_cache_hits;
-		stats.region_slow_path_allocations = region_stats.slow_path_allocations;
-		stats.region_slow_path_deallocations = region_stats.slow_path_deallocations;
-		stats.region_refills = region_stats.refills;
-		stats.region_refill_bytes = region_stats.refill_bytes;
-		stats.region_refill_failures = region_stats.refill_failures;
-		stats.region_upstream_failures = region_stats.upstream_failures;
-		stats.region_chunk_bytes_current = region_stats.chunk_bytes_current;
-		stats.region_chunk_bytes_high_water = region_stats.chunk_bytes_high_water;
+		stats.page_size = static_cast<idx_t>(impl_->buffer->getPageSize());
 	}
+	stats.budget_charged_bytes = impl_->budget_charged_bytes.load(std::memory_order_relaxed);
+	stats.budget_failures = impl_->budget_failures.load(std::memory_order_relaxed);
+	stats.arena_requests = impl_->arena_requests.load(std::memory_order_relaxed);
+	stats.arena_requested_bytes = impl_->arena_requested_bytes.load(std::memory_order_relaxed);
+	stats.arena_failures = impl_->arena_failures.load(std::memory_order_relaxed);
+	stats.reallocations = impl_->reallocations.load(std::memory_order_relaxed);
+	stats.reallocation_bytes_copied = impl_->reallocation_bytes_copied.load(std::memory_order_relaxed);
+	stats.query_regions_created = impl_->query_regions_created.load(std::memory_order_relaxed);
+	stats.query_regions_retired = impl_->query_regions_retired.load(std::memory_order_relaxed);
+	stats.query_regions_deferred = impl_->query_regions_deferred.load(std::memory_order_relaxed);
 	return stats;
+}
+
+
+//===--------------------------------------------------------------------===//
+// UmbraQueryMemoryHandle
+//===--------------------------------------------------------------------===//
+
+namespace {
+
+struct QueryAllocatorData final : PrivateAllocatorData {
+	QueryAllocatorData(UmbraQueryMemoryHandle &memory_p, Allocator &fallback_p)
+	    : memory(memory_p), fallback(fallback_p) {
+	}
+	UmbraQueryMemoryHandle &memory;
+	Allocator &fallback;
+};
+
+data_ptr_t QueryAllocate(PrivateAllocatorData *private_data, idx_t size) {
+	auto &data = private_data->Cast<QueryAllocatorData>();
+	return static_cast<data_ptr_t>(data.memory.Allocate(size));
+}
+
+void QueryFree(PrivateAllocatorData *private_data, data_ptr_t pointer, idx_t size) {
+	auto &data = private_data->Cast<QueryAllocatorData>();
+	if (data.memory.Owns(pointer)) {
+		data.memory.Free(pointer, size);
+		return;
+	}
+	data.fallback.FreeData(pointer, size);
+}
+
+data_ptr_t QueryReallocate(PrivateAllocatorData *private_data, data_ptr_t pointer, idx_t old_size, idx_t new_size) {
+	auto &data = private_data->Cast<QueryAllocatorData>();
+	if (data.memory.Owns(pointer)) {
+		return static_cast<data_ptr_t>(data.memory.Reallocate(pointer, old_size, new_size));
+	}
+	return data.fallback.ReallocateData(pointer, old_size, new_size);
+}
+
+} // namespace
+
+struct UmbraQueryMemoryHandle::Impl {
+	StandardBufferManager &manager;
+	UmbraBufferAllocatorBacking *backing;
+	Allocator &fallback;
+	//! Query region backed directly by the database MemoryBuffer source.
+	unique_ptr<umbra_allocator::MemoryRegion> region;
+	uintptr_t embedded_begin = 0;
+	uintptr_t embedded_end = 0;
+	//! Handle-bound allocator views threaded through query execution.
+	unique_ptr<Allocator> query_allocator;
+	unique_ptr<BufferAllocator> query_buffer_allocator;
+
+	Impl(StandardBufferManager &manager_p, UmbraBufferAllocatorBacking &backing_p, Allocator &fallback_p,
+	     UmbraQueryMemoryHandle &owner)
+	    : manager(manager_p), backing(&backing_p), fallback(fallback_p) {
+		auto *source = backing->GetSource();
+		if (!source) {
+			throw OutOfMemoryException("Failed to initialize Umbra query memory arena");
+		}
+		region = make_uniq<umbra_allocator::MemoryRegion>(source, backing->IsTrackingEnabled());
+		const auto range = region->getEmbeddedRange();
+		embedded_begin = reinterpret_cast<uintptr_t>(range.first);
+		embedded_end = embedded_begin + range.second;
+		auto data = make_uniq<QueryAllocatorData>(owner, fallback);
+		query_allocator = make_uniq<Allocator>(QueryAllocate, QueryFree, QueryReallocate, std::move(data));
+		query_buffer_allocator = make_uniq<BufferAllocator>(manager, owner);
+		backing->RecordRegionCreated();
+	}
+
+	~Impl() {
+		if (backing) {
+			backing->RecordRegionRetired(false);
+		}
+	}
+};
+
+UmbraQueryMemoryHandle::UmbraQueryMemoryHandle(StandardBufferManager &manager,
+                                               UmbraBufferAllocatorBacking &backing, Allocator &fallback)
+    : impl_(new Impl(manager, backing, fallback, *this)) {
+}
+
+UmbraQueryMemoryHandle::~UmbraQueryMemoryHandle() = default;
+
+void *UmbraQueryMemoryHandle::Allocate(idx_t size) {
+	if (!impl_ || !impl_->region) {
+		throw OutOfMemoryException("Failed to allocate %llu bytes in Umbra query memory",
+		                           static_cast<unsigned long long>(size));
+	}
+	void *pointer = impl_->region->allocate(static_cast<uintptr_t>(size));
+	if (!pointer) {
+		if (impl_->backing) {
+			impl_->backing->RecordRequest(size, false);
+		}
+		throw OutOfMemoryException("Failed to allocate %llu bytes in Umbra query memory",
+		                           static_cast<unsigned long long>(size));
+	}
+	if (impl_->backing) {
+		impl_->backing->RecordRequest(size, true);
+	}
+	return pointer;
+}
+
+void UmbraQueryMemoryHandle::Free(void *ptr, idx_t size) noexcept {
+	if (!impl_ || !impl_->region || !ptr) {
+		return;
+	}
+	impl_->region->deallocate(ptr, static_cast<uintptr_t>(size));
+}
+
+void *UmbraQueryMemoryHandle::Reallocate(void *ptr, idx_t old_size, idx_t new_size) {
+	if (old_size == new_size) {
+		return ptr;
+	}
+	void *result = Allocate(new_size);
+	const idx_t copied = MinValue(old_size, new_size);
+	memcpy(result, ptr, copied);
+	Free(ptr, old_size);
+	if (impl_ && impl_->backing) {
+		impl_->backing->RecordReallocation(copied);
+	}
+	return result;
+}
+
+bool UmbraQueryMemoryHandle::Owns(const void *ptr) const noexcept {
+	if (!impl_ || !ptr) {
+		return false;
+	}
+	const uintptr_t address = reinterpret_cast<uintptr_t>(ptr);
+	if (address >= impl_->embedded_begin && address < impl_->embedded_end) {
+		return true;
+	}
+	return impl_->backing && impl_->backing->IsInArena(ptr);
+}
+
+Allocator &UmbraQueryMemoryHandle::GetAllocator() {
+	return *impl_->query_allocator;
+}
+
+BufferAllocator &UmbraQueryMemoryHandle::GetBufferAllocator() {
+	return *impl_->query_buffer_allocator;
+}
+
+UmbraBufferAllocatorStats UmbraQueryMemoryHandle::GetStats() const {
+	if (!impl_ || !impl_->backing) {
+		return UmbraBufferAllocatorStats {};
+	}
+	return impl_->backing->GetStats();
 }
 
 } // namespace duckdb

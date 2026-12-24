@@ -22,13 +22,21 @@ VectorListBuffer::VectorListBuffer(capacity_t capacity, const LogicalType &list_
 }
 
 VectorListBuffer::VectorListBuffer(data_ptr_t data, count_t count, const Vector &vector)
-    : StandardVectorBuffer(data, count, sizeof(list_entry_t)) {
+    : VectorListBuffer(data, count, vector, nullptr) {
+}
+VectorListBuffer::VectorListBuffer(data_ptr_t data, count_t count, const Vector &vector,
+                                   optional_ptr<Allocator> allocator_p)
+    : StandardVectorBuffer(data, count, sizeof(list_entry_t), allocator_p) {
 	buffer_type = VectorBufferType::LIST_BUFFER;
 	child = make_uniq<Vector>(Vector::Ref(vector));
 }
 
 VectorListBuffer::VectorListBuffer(data_ptr_t data, count_t count, const VectorListBuffer &parent)
-    : StandardVectorBuffer(data, count, sizeof(list_entry_t)) {
+    : VectorListBuffer(data, count, parent, nullptr) {
+}
+VectorListBuffer::VectorListBuffer(data_ptr_t data, count_t count, const VectorListBuffer &parent,
+                                   optional_ptr<Allocator> allocator_p)
+    : StandardVectorBuffer(data, count, sizeof(list_entry_t), allocator_p) {
 	buffer_type = VectorBufferType::LIST_BUFFER;
 	child = make_uniq<Vector>(Vector::Ref(parent.GetChild()));
 }
@@ -121,7 +129,8 @@ void VectorListBuffer::VerifyInternal(const LogicalType &type, const SelectionVe
 		child->Verify();
 		return;
 	}
-	SelectionVector child_sel(total_size);
+	auto allocator = GetAllocator();
+	SelectionVector child_sel = allocator ? SelectionVector(*allocator, total_size) : SelectionVector(total_size);
 	idx_t child_count = 0;
 	for (idx_t i = 0; i < count; i++) {
 		auto idx = sel.get_index(i);
@@ -141,7 +150,8 @@ buffer_ptr<VectorBuffer> VectorListBuffer::SliceInternal(const LogicalType &type
 	auto type_size = GetTypeIdSize(type.InternalType());
 	auto offset_ptr = data_ptr ? data_ptr + type_size * offset : nullptr;
 	auto count = count_t(end - offset);
-	auto result = make_buffer<VectorListBuffer>(offset_ptr, count, *this);
+	auto allocator = GetAllocator();
+	auto result = make_buffer_with_allocator<VectorListBuffer>(allocator, offset_ptr, count, *this, allocator);
 	result->GetValidityMask().Slice(validity, offset, count);
 	result->AddAuxiliaryData(make_uniq<VectorBufferHolder>(buffer_from_this()));
 	return result;
@@ -149,7 +159,8 @@ buffer_ptr<VectorBuffer> VectorListBuffer::SliceInternal(const LogicalType &type
 
 buffer_ptr<VectorBuffer> VectorListBuffer::ConstantSliceInternal(const LogicalType &type, count_t count) {
 	// a constant has one physical entry - the logical count is tracked separately from the physical capacity
-	auto result = make_buffer<VectorListBuffer>(data_ptr, count_t(1ULL), *child);
+	auto allocator = GetAllocator();
+	auto result = make_buffer_with_allocator<VectorListBuffer>(allocator, data_ptr, count_t(1ULL), *child, allocator);
 	result->GetValidityMask().Set(0, validity.RowIsValid(0));
 	result->SetVectorType(VectorType::CONSTANT_VECTOR);
 	result->SetVectorSize(count);
@@ -168,7 +179,7 @@ void VectorListBuffer::ToUnifiedFormat(UnifiedVectorFormat &format) const {
 }
 
 buffer_ptr<VectorBuffer> VectorListBuffer::CreateBuffer(AllocatedData &&new_data, count_t count) const {
-	return make_buffer<VectorListBuffer>(std::move(new_data), count, *this);
+	return make_buffer_with_allocator<VectorListBuffer>(new_data.GetAllocator(), std::move(new_data), count, *this);
 }
 
 void VectorListBuffer::CopyInternal(const Vector &source, const SelectionVector &source_sel, idx_t source_count,
@@ -369,7 +380,9 @@ void ListVector::PushBack(Vector &target, const Value &insert) {
 idx_t ListVector::GetConsecutiveChildList(const Vector &list, Vector &result, idx_t offset, idx_t count) {
 	auto info = ListVector::GetConsecutiveChildListInfo(list, offset, count);
 	if (info.needs_slicing) {
-		SelectionVector sel(info.child_list_info.length);
+		auto allocator = list.GetBufferRef() ? list.GetBufferRef()->GetAllocator() : nullptr;
+		SelectionVector sel = allocator ? SelectionVector(*allocator, info.child_list_info.length)
+		                                : SelectionVector(info.child_list_info.length);
 		ListVector::GetConsecutiveChildSelVector(list, sel, offset, count);
 
 		result.Slice(sel, info.child_list_info.length);

@@ -949,6 +949,7 @@ BufferAllocator::BufferAllocator(StandardBufferManager &manager, UmbraQueryMemor
 	                return data->Cast<BufferAllocatorData>().Reallocate(pointer, old_size, size);
                 },
                 make_uniq<BufferAllocatorData>(manager, &query_memory)) {
+	SetUmbraQueryAllocator(true);
 }
 
 HugeAllocation BufferAllocator::AllocateHuge(idx_t size) {

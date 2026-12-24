@@ -73,8 +73,8 @@ TEST_CASE("Umbra query regions serve query allocations", "[api][umbra_buffer_all
 	REQUIRE(stats.configured_arena_memory == ARENA_SIZE);
 	REQUIRE(stats.page_size == 64 * 1024);
 	REQUIRE(stats.arena_size == ARENA_SIZE);
-	REQUIRE(stats.query_regions_created >= 1);
-	REQUIRE(stats.query_regions_retired >= 1);
+	REQUIRE(stats.query_regions_created == 1);
+	REQUIRE(stats.query_regions_retired == 0);
 	REQUIRE(stats.arena_requests > 0);
 	REQUIRE(stats.budget_charged_bytes > 0);
 	REQUIRE(stats.budget_charged_bytes <= stats.arena_size);
@@ -87,7 +87,39 @@ TEST_CASE("Umbra query regions serve query allocations", "[api][umbra_buffer_all
 	stats = BufferAllocator::Get(*db.instance).GetUmbraStats();
 	REQUIRE(stats.budget_charged_bytes >= charged_after_first);
 	REQUIRE(stats.budget_charged_bytes <= stats.arena_size);
-	REQUIRE(stats.query_regions_created >= 2);
+	REQUIRE(stats.query_regions_created == 1);
+}
+
+TEST_CASE("Umbra memory region persists for the connection lifetime", "[api][umbra_buffer_allocator]") {
+	constexpr idx_t ARENA_SIZE = 32 * 1024 * 1024;
+	DBConfig config;
+	EnableUmbra(config, ARENA_SIZE);
+	DuckDB db(nullptr, &config);
+	idx_t requests_after_first = 0;
+	{
+		Connection con(db);
+		auto result = con.Query("SELECT i, count(*) FROM range(20000) t(i) GROUP BY i");
+		REQUIRE(result);
+		REQUIRE_FALSE(result->HasError());
+		auto stats = BufferAllocator::Get(*db.instance).GetUmbraStats();
+		REQUIRE(stats.query_regions_created == 1);
+		REQUIRE(stats.query_regions_retired == 0);
+		REQUIRE(stats.region_allocation_requests > 0);
+		requests_after_first = stats.arena_requests;
+		REQUIRE(requests_after_first > 0);
+
+		result = con.Query("SELECT i, count(*) FROM range(20000) t(i) GROUP BY i");
+		REQUIRE(result);
+		REQUIRE_FALSE(result->HasError());
+		stats = BufferAllocator::Get(*db.instance).GetUmbraStats();
+		REQUIRE(stats.query_regions_created == 1);
+		REQUIRE(stats.query_regions_retired == 0);
+		REQUIRE(stats.arena_requests > requests_after_first);
+		REQUIRE(stats.region_allocation_requests > 0);
+	}
+	auto stats = BufferAllocator::Get(*db.instance).GetUmbraStats();
+	REQUIRE(stats.query_regions_created == 1);
+	REQUIRE(stats.query_regions_retired == 1);
 }
 
 TEST_CASE("Umbra arena is strictly bounded and errors on exhaustion", "[api][umbra_buffer_allocator]") {

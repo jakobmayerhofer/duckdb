@@ -21,6 +21,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -412,6 +413,7 @@ struct BenchOptions {
 	std::vector<std::string> modes = {"baseline", "umbra"};
 	uint64_t arena_size = 0; // 0 = auto (arena_percent of memory_limit)
 	double arena_percent = 40.0; // arena percentage of memory_limit when arena_size == 0
+	uint64_t umbra_page_size = 0; // 0 = MemoryBuffer default (64 KiB)
 	idx_t threads = 32;
 	uint64_t sql_iterations = 1;
 	WorkloadSelection workloads = {true, false, false, false, false, false, "sql"};
@@ -430,7 +432,33 @@ struct BenchOptions {
 	std::string extension_directory;
 	bool allow_unsigned_extensions = false;
 	bool tracking_stats = false;
+	//! Profiling hooks: pause after setup/warmup until FILE.go appears, and report query-phase CPU time.
+	std::string profile_ready_file;
+	bool profile_cpu_stats = false;
 };
+
+void WaitForProfileGo(const BenchOptions &opt) {
+	if (opt.profile_ready_file.empty()) {
+		return;
+	}
+	const std::string go_file = opt.profile_ready_file + ".go";
+	{
+		std::ofstream ready(opt.profile_ready_file, std::ios::trunc);
+		if (!ready) {
+			throw std::runtime_error("cannot write profile ready file: " + opt.profile_ready_file);
+		}
+		ready << "ready\n";
+		ready.flush();
+	}
+	const auto wait_start = Clock::now();
+	while (!std::filesystem::exists(go_file)) {
+		const double waited_ms = std::chrono::duration<double, std::milli>(Clock::now() - wait_start).count();
+		if (waited_ms > 120000.0) {
+			throw std::runtime_error("timed out waiting for profile go file: " + go_file);
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	}
+}
 
 bool ApplyCli(int argc, char **argv, BenchOptions &opt, std::string &err) {
 	for (int i = 1; i < argc; i++) {
@@ -463,6 +491,10 @@ bool ApplyCli(int argc, char **argv, BenchOptions &opt, std::string &err) {
 				opt.tracking_stats = true;
 				continue;
 			}
+			if (key == "profile-cpu-stats") {
+				opt.profile_cpu_stats = true;
+				continue;
+			}
 			if (i + 1 >= argc || std::string(argv[i + 1]).rfind("--", 0) == 0) {
 				err = "missing value for --" + key;
 				return false;
@@ -484,6 +516,11 @@ bool ApplyCli(int argc, char **argv, BenchOptions &opt, std::string &err) {
 			opt.tracking_stats = (lower == "1" || lower == "true" || lower == "yes" || lower == "on");
 			continue;
 		}
+		if (key == "profile-cpu-stats") {
+			const std::string lower = ToLower(Trim(value));
+			opt.profile_cpu_stats = (lower == "1" || lower == "true" || lower == "yes" || lower == "on");
+			continue;
+		}
 		if (key == "mode") {
 			if (!ParseModeList(value, opt.modes, err)) {
 				return false;
@@ -494,6 +531,10 @@ bool ApplyCli(int argc, char **argv, BenchOptions &opt, std::string &err) {
 			}
 		} else if (key == "arena-percent") {
 			if (!ParseDoubleValue(value, opt.arena_percent, err)) {
+				return false;
+			}
+		} else if (key == "umbra-page-size") {
+			if (!ParseSizeValue(value, true, opt.umbra_page_size, err)) {
 				return false;
 			}
 		} else if (key == "threads") {
@@ -558,6 +599,8 @@ bool ApplyCli(int argc, char **argv, BenchOptions &opt, std::string &err) {
 			opt.max_temp_size = parsed;
 		} else if (key == "extension-directory") {
 			opt.extension_directory = value;
+		} else if (key == "profile-ready-file") {
+			opt.profile_ready_file = value;
 		} else {
 			err = "unknown option --" + key;
 			return false;
@@ -651,6 +694,8 @@ void PrintUsage(const char *program) {
 	          << "                      --extension-directory is set; boolean flag, no value)\n"
 	          << "  --tracking-stats    Enable Umbra allocator hot-path statistics recording\n"
 	          << "                      (default: off for pure-speed measurements)\n"
+	          << "  --profile-ready-file FILE  Pause after setup/warmup and write FILE; resume when FILE.go exists\n"
+	          << "  --profile-cpu-stats         Report process user/system CPU time consumed by the query phase\n"
 	          << "  --help, -h          Show this help and exit\n"
 	          << "\n"
 	          << "Workloads:\n"
@@ -738,6 +783,36 @@ RssInfo GetRssInfo() {
 
 double ElapsedMs(Clock::time_point start, Clock::time_point end) {
 	return std::chrono::duration<double, std::milli>(end - start).count();
+}
+
+struct CpuTimeMs {
+	double user_ms = 0;
+	double sys_ms = 0;
+	int64_t minor_faults = 0;
+	int64_t major_faults = 0;
+};
+
+CpuTimeMs GetProcessCpuTimeMs() {
+	CpuTimeMs result;
+	struct rusage usage;
+	if (getrusage(RUSAGE_SELF, &usage) == 0) {
+		result.user_ms = static_cast<double>(usage.ru_utime.tv_sec) * 1000.0 +
+		                 static_cast<double>(usage.ru_utime.tv_usec) / 1000.0;
+		result.sys_ms = static_cast<double>(usage.ru_stime.tv_sec) * 1000.0 +
+		                static_cast<double>(usage.ru_stime.tv_usec) / 1000.0;
+		result.minor_faults = static_cast<int64_t>(usage.ru_minflt);
+		result.major_faults = static_cast<int64_t>(usage.ru_majflt);
+	}
+	return result;
+}
+
+CpuTimeMs CpuTimeDelta(const CpuTimeMs &start, const CpuTimeMs &end) {
+	CpuTimeMs result;
+	result.user_ms = end.user_ms >= start.user_ms ? end.user_ms - start.user_ms : 0;
+	result.sys_ms = end.sys_ms >= start.sys_ms ? end.sys_ms - start.sys_ms : 0;
+	result.minor_faults = end.minor_faults >= start.minor_faults ? end.minor_faults - start.minor_faults : 0;
+	result.major_faults = end.major_faults >= start.major_faults ? end.major_faults - start.major_faults : 0;
+	return result;
 }
 
 //===--------------------------------------------------------------------===//
@@ -997,6 +1072,10 @@ struct SqlOutcome {
 	double setup_ms = 0;
 	double warmup_ms = 0;
 	double query_ms = 0;
+	double query_cpu_user_ms = 0;
+	double query_cpu_sys_ms = 0;
+	int64_t query_minor_faults = 0;
+	int64_t query_major_faults = 0;
 	double elapsed_ms = 0;
 	uint64_t queries = 0;
 	bool failed = false;
@@ -1017,6 +1096,8 @@ SqlOutcome RunSqlWorkload(Connection &con, const BenchOptions &opt, const SqlExp
 		return out;
 	}
 	out.setup_ms = ElapsedMs(setup_start, Clock::now());
+	WaitForProfileGo(opt);
+	const auto cpu_start = opt.profile_cpu_stats ? GetProcessCpuTimeMs() : CpuTimeMs {};
 	const auto query_start = Clock::now();
 	try {
 		for (uint64_t iter = 0; iter < opt.sql_iterations; iter++) {
@@ -1027,6 +1108,13 @@ SqlOutcome RunSqlWorkload(Connection &con, const BenchOptions &opt, const SqlExp
 		out.error = ex.what();
 	}
 	out.query_ms = ElapsedMs(query_start, Clock::now());
+	if (opt.profile_cpu_stats) {
+		const auto delta = CpuTimeDelta(cpu_start, GetProcessCpuTimeMs());
+		out.query_cpu_user_ms = delta.user_ms;
+		out.query_cpu_sys_ms = delta.sys_ms;
+		out.query_minor_faults = delta.minor_faults;
+		out.query_major_faults = delta.major_faults;
+	}
 	out.elapsed_ms = out.setup_ms + out.query_ms;
 	return out;
 }
@@ -1052,6 +1140,10 @@ struct TpchOutcome {
 	int available = -1;
 	double generate_ms = 0;
 	double query_ms = 0;
+	double query_cpu_user_ms = 0;
+	double query_cpu_sys_ms = 0;
+	int64_t query_minor_faults = 0;
+	int64_t query_major_faults = 0;
 	double elapsed_ms = 0;
 	uint64_t queries = 0;
 	bool failed = false;
@@ -1099,6 +1191,8 @@ TpchOutcome RunTpchWorkload(Connection &con, const BenchOptions &opt) {
 		timing.query = query_nr;
 		out.query_timings.push_back(timing);
 	}
+	WaitForProfileGo(opt);
+	const auto cpu_start = opt.profile_cpu_stats ? GetProcessCpuTimeMs() : CpuTimeMs {};
 	const auto query_start = Clock::now();
 	try {
 		for (uint64_t iteration = 0; iteration < opt.tpch_iterations; iteration++) {
@@ -1122,6 +1216,13 @@ TpchOutcome RunTpchWorkload(Connection &con, const BenchOptions &opt) {
 		out.error = ex.what();
 	}
 	out.query_ms = ElapsedMs(query_start, Clock::now());
+	if (opt.profile_cpu_stats) {
+		const auto delta = CpuTimeDelta(cpu_start, GetProcessCpuTimeMs());
+		out.query_cpu_user_ms = delta.user_ms;
+		out.query_cpu_sys_ms = delta.sys_ms;
+		out.query_minor_faults = delta.minor_faults;
+		out.query_major_faults = delta.major_faults;
+	}
 	out.elapsed_ms = out.generate_ms + out.query_ms;
 	return out;
 }
@@ -1210,6 +1311,10 @@ struct BenchOutcome {
 	double setup_ms = 0;
 	double warmup_ms = 0;
 	double query_ms = 0;
+	double query_cpu_user_ms = 0;
+	double query_cpu_sys_ms = 0;
+	int64_t query_minor_faults = 0;
+	int64_t query_major_faults = 0;
 	double elapsed_ms = 0;
 	uint64_t queries = 0;
 	bool failed = false;
@@ -1282,6 +1387,8 @@ BenchOutcome RunExternalBenchmark(Connection &con, DatabaseInstance &db, const B
 			}
 			out.warmup_ms = ElapsedMs(warmup_start, Clock::now());
 		}
+		WaitForProfileGo(opt);
+		const auto cpu_start = opt.profile_cpu_stats ? GetProcessCpuTimeMs() : CpuTimeMs {};
 		out.has_query_stats = true;
 		out.stats_before = BufferAllocator::Get(db).GetUmbraStats();
 		const auto query_start = Clock::now();
@@ -1307,6 +1414,13 @@ BenchOutcome RunExternalBenchmark(Connection &con, DatabaseInstance &db, const B
 			out.error = ex.what();
 		}
 		out.query_ms = ElapsedMs(query_start, Clock::now());
+		if (opt.profile_cpu_stats) {
+			const auto delta = CpuTimeDelta(cpu_start, GetProcessCpuTimeMs());
+			out.query_cpu_user_ms = delta.user_ms;
+			out.query_cpu_sys_ms = delta.sys_ms;
+			out.query_minor_faults = delta.minor_faults;
+			out.query_major_faults = delta.major_faults;
+		}
 		if (out.has_query_stats) {
 			out.stats_after = BufferAllocator::Get(db).GetUmbraStats();
 		}
@@ -1373,6 +1487,8 @@ BenchOutcome RunTpcdsWorkload(Connection &con, DatabaseInstance &db, const Bench
 		}
 		out.warmup_ms = ElapsedMs(warmup_start, Clock::now());
 	}
+	WaitForProfileGo(opt);
+	const auto cpu_start = opt.profile_cpu_stats ? GetProcessCpuTimeMs() : CpuTimeMs {};
 	out.has_query_stats = true;
 	out.stats_before = BufferAllocator::Get(db).GetUmbraStats();
 	const auto query_start = Clock::now();
@@ -1398,6 +1514,13 @@ BenchOutcome RunTpcdsWorkload(Connection &con, DatabaseInstance &db, const Bench
 		out.error = ex.what();
 	}
 	out.query_ms = ElapsedMs(query_start, Clock::now());
+	if (opt.profile_cpu_stats) {
+		const auto delta = CpuTimeDelta(cpu_start, GetProcessCpuTimeMs());
+		out.query_cpu_user_ms = delta.user_ms;
+		out.query_cpu_sys_ms = delta.sys_ms;
+		out.query_minor_faults = delta.minor_faults;
+		out.query_major_faults = delta.major_faults;
+	}
 	out.stats_after = BufferAllocator::Get(db).GetUmbraStats();
 	out.elapsed_ms = out.setup_ms + out.warmup_ms + out.query_ms;
 	return out;
@@ -1423,11 +1546,16 @@ struct ModeResult {
 	uint64_t rss_peak_bytes = 0;
 	uint64_t logical_used_bytes = 0;
 	uint64_t logical_max_bytes = 0;
+	uint64_t used_swap_bytes = 0;
 
 	bool ran_sql = false;
 	double sql_elapsed_ms = 0;
 	double sql_setup_ms = 0;
 	double sql_query_ms = 0;
+	double sql_query_cpu_user_ms = 0;
+	double sql_query_cpu_sys_ms = 0;
+	int64_t sql_query_minor_faults = 0;
+	int64_t sql_query_major_faults = 0;
 	uint64_t sql_queries = 0;
 	double sql_queries_per_sec = 0;
 
@@ -1436,6 +1564,10 @@ struct ModeResult {
 	double tpch_elapsed_ms = 0;
 	double tpch_generate_ms = 0;
 	double tpch_query_ms = 0;
+	double tpch_query_cpu_user_ms = 0;
+	double tpch_query_cpu_sys_ms = 0;
+	int64_t tpch_query_minor_faults = 0;
+	int64_t tpch_query_major_faults = 0;
 	uint64_t tpch_queries = 0;
 	double tpch_queries_per_sec = 0;
 	std::vector<TpchQueryTiming> tpch_query_timings;
@@ -1469,6 +1601,7 @@ ModeResult RunMode(const std::string &mode_name, const BenchOptions &opt, const 
 	};
 
 	try {
+		SetUmbraBufferAllocatorPageSize(static_cast<idx_t>(opt.umbra_page_size));
 		DBConfig config;
 		config.options.enable_umbra_buffer_allocator = enable_umbra;
 		config.options.umbra_buffer_allocator_memory = static_cast<idx_t>(opt.arena_size);
@@ -1503,6 +1636,10 @@ ModeResult RunMode(const std::string &mode_name, const BenchOptions &opt, const 
 			res.sql_elapsed_ms = out.elapsed_ms;
 			res.sql_setup_ms = out.setup_ms;
 			res.sql_query_ms = out.query_ms;
+			res.sql_query_cpu_user_ms = out.query_cpu_user_ms;
+			res.sql_query_cpu_sys_ms = out.query_cpu_sys_ms;
+			res.sql_query_minor_faults = out.query_minor_faults;
+			res.sql_query_major_faults = out.query_major_faults;
 			res.sql_queries = out.queries;
 			if (out.query_ms > 0 && out.queries > 0) {
 				res.sql_queries_per_sec = static_cast<double>(out.queries) / (out.query_ms / 1000.0);
@@ -1518,6 +1655,10 @@ ModeResult RunMode(const std::string &mode_name, const BenchOptions &opt, const 
 			res.tpch_elapsed_ms = out.elapsed_ms;
 			res.tpch_generate_ms = out.generate_ms;
 			res.tpch_query_ms = out.query_ms;
+			res.tpch_query_cpu_user_ms = out.query_cpu_user_ms;
+			res.tpch_query_cpu_sys_ms = out.query_cpu_sys_ms;
+			res.tpch_query_minor_faults = out.query_minor_faults;
+			res.tpch_query_major_faults = out.query_major_faults;
 			res.tpch_queries = out.queries;
 			res.tpch_query_timings = std::move(out.query_timings);
 			res.tpch_iteration_ms = std::move(out.iteration_ms);
@@ -1552,6 +1693,7 @@ ModeResult RunMode(const std::string &mode_name, const BenchOptions &opt, const 
 		BufferManager &bm = BufferManager::GetBufferManager(*db.instance);
 		res.logical_used_bytes = static_cast<uint64_t>(bm.GetUsedMemory());
 		res.logical_max_bytes = static_cast<uint64_t>(bm.GetMaxMemory());
+		res.used_swap_bytes = static_cast<uint64_t>(bm.GetUsedSwap());
 		const auto rss = GetRssInfo();
 		res.rss_bytes = rss.current;
 		res.rss_peak_bytes = rss.peak;
@@ -1611,6 +1753,12 @@ void PrintBenchOutcome(const BenchOutcome &out) {
 	                                   ? static_cast<double>(out.queries) / (out.query_ms / 1000.0)
 	                                   : 0.0;
 	PrintKeyDouble(key("_queries_per_sec").c_str(), queries_per_sec);
+	if (out.query_cpu_user_ms > 0 || out.query_cpu_sys_ms > 0) {
+		PrintKeyDouble(key("_query_cpu_user_ms").c_str(), out.query_cpu_user_ms);
+		PrintKeyDouble(key("_query_cpu_sys_ms").c_str(), out.query_cpu_sys_ms);
+		PrintKeyInt(key("_query_minor_faults").c_str(), out.query_minor_faults);
+		PrintKeyInt(key("_query_major_faults").c_str(), out.query_major_faults);
+	}
 	for (size_t idx = 0; idx < out.iteration_ms.size(); idx++) {
 		const std::string iter_key = key("_iter_" + std::to_string(idx + 1) + "_ms");
 		PrintKeyDouble(iter_key.c_str(), out.iteration_ms[idx]);
@@ -1652,6 +1800,23 @@ void PrintBenchOutcome(const BenchOutcome &out) {
 	print_delta("buffer_splits", a.buffer_splits, b.buffer_splits);
 	print_delta("buffer_merges", a.buffer_merges, b.buffer_merges);
 	print_delta("buffer_lock_contentions", a.buffer_lock_contentions, b.buffer_lock_contentions);
+	print_delta("region_allocation_requests", a.region_allocation_requests, b.region_allocation_requests);
+	print_delta("region_allocation_failures", a.region_allocation_failures, b.region_allocation_failures);
+	print_delta("region_requested_bytes", a.region_requested_bytes, b.region_requested_bytes);
+	print_delta("region_returned_bytes", a.region_returned_bytes, b.region_returned_bytes);
+	print_delta("region_deallocation_requests", a.region_deallocation_requests, b.region_deallocation_requests);
+	print_delta("region_deallocated_bytes", a.region_deallocated_bytes, b.region_deallocated_bytes);
+	print_delta("region_small_allocations", a.region_small_allocations, b.region_small_allocations);
+	print_delta("region_large_allocations", a.region_large_allocations, b.region_large_allocations);
+	print_delta("region_local_free_list_hits", a.region_local_free_list_hits, b.region_local_free_list_hits);
+	print_delta("region_local_range_cache_hits", a.region_local_range_cache_hits, b.region_local_range_cache_hits);
+	print_delta("region_slow_path_allocations", a.region_slow_path_allocations, b.region_slow_path_allocations);
+	print_delta("region_slow_path_deallocations", a.region_slow_path_deallocations, b.region_slow_path_deallocations);
+	print_delta("region_refills", a.region_refills, b.region_refills);
+	print_delta("region_refill_bytes", a.region_refill_bytes, b.region_refill_bytes);
+	print_delta("region_refill_failures", a.region_refill_failures, b.region_refill_failures);
+	print_delta("region_upstream_failures", a.region_upstream_failures, b.region_upstream_failures);
+	PrintKeyU64(key("_query_region_chunk_bytes_high_water").c_str(), b.region_chunk_bytes_high_water);
 	PrintKeyU64(key("_query_arena_high_water_bytes").c_str(), b.arena_high_water_bytes);
 	PrintKeyU64(key("_query_buffer_high_water_bytes").c_str(), b.buffer_high_water_bytes);
 	PrintKeyU64(key("_query_buffer_current_allocated_bytes").c_str(), b.buffer_current_allocated_bytes);
@@ -1676,12 +1841,19 @@ void PrintModeResult(const ModeResult &res) {
 	PrintKeyU64("rss_peak_bytes", res.rss_peak_bytes);
 	PrintKeyU64("logical_used_bytes", res.logical_used_bytes);
 	PrintKeyU64("logical_max_bytes", res.logical_max_bytes);
+	PrintKeyU64("used_swap_bytes", res.used_swap_bytes);
 
 	// Per-workload breakdown.
 	PrintKeyU64("ran_sql", res.ran_sql ? 1 : 0);
 	PrintKeyDouble("sql_elapsed_ms", res.sql_elapsed_ms);
 	PrintKeyDouble("sql_setup_ms", res.sql_setup_ms);
 	PrintKeyDouble("sql_query_elapsed_ms", res.sql_query_ms);
+	if (res.sql_query_cpu_user_ms > 0 || res.sql_query_cpu_sys_ms > 0) {
+		PrintKeyDouble("sql_query_cpu_user_ms", res.sql_query_cpu_user_ms);
+		PrintKeyDouble("sql_query_cpu_sys_ms", res.sql_query_cpu_sys_ms);
+		PrintKeyInt("sql_query_minor_faults", res.sql_query_minor_faults);
+		PrintKeyInt("sql_query_major_faults", res.sql_query_major_faults);
+	}
 	PrintKeyU64("sql_queries", res.sql_queries);
 	PrintKeyDouble("sql_queries_per_sec", res.sql_queries_per_sec);
 	PrintKeyU64("ran_tpch", res.ran_tpch ? 1 : 0);
@@ -1689,6 +1861,12 @@ void PrintModeResult(const ModeResult &res) {
 	PrintKeyDouble("tpch_elapsed_ms", res.tpch_elapsed_ms);
 	PrintKeyDouble("tpch_generate_ms", res.tpch_generate_ms);
 	PrintKeyDouble("tpch_query_elapsed_ms", res.tpch_query_ms);
+	if (res.tpch_query_cpu_user_ms > 0 || res.tpch_query_cpu_sys_ms > 0) {
+		PrintKeyDouble("tpch_query_cpu_user_ms", res.tpch_query_cpu_user_ms);
+		PrintKeyDouble("tpch_query_cpu_sys_ms", res.tpch_query_cpu_sys_ms);
+		PrintKeyInt("tpch_query_minor_faults", res.tpch_query_minor_faults);
+		PrintKeyInt("tpch_query_major_faults", res.tpch_query_major_faults);
+	}
 	PrintKeyU64("tpch_queries", res.tpch_queries);
 	PrintKeyDouble("tpch_queries_per_sec", res.tpch_queries_per_sec);
 	for (size_t idx = 0; idx < res.tpch_iteration_ms.size(); idx++) {
@@ -1738,6 +1916,18 @@ void PrintModeResult(const ModeResult &res) {
 	PrintKeyU64("buffer_splits", s.buffer_splits);
 	PrintKeyU64("buffer_merges", s.buffer_merges);
 	PrintKeyU64("buffer_lock_contentions", s.buffer_lock_contentions);
+	PrintKeyU64("region_allocation_requests", s.region_allocation_requests);
+	PrintKeyU64("region_allocation_failures", s.region_allocation_failures);
+	PrintKeyU64("region_small_allocations", s.region_small_allocations);
+	PrintKeyU64("region_large_allocations", s.region_large_allocations);
+	PrintKeyU64("region_local_free_list_hits", s.region_local_free_list_hits);
+	PrintKeyU64("region_local_range_cache_hits", s.region_local_range_cache_hits);
+	PrintKeyU64("region_slow_path_allocations", s.region_slow_path_allocations);
+	PrintKeyU64("region_refills", s.region_refills);
+	PrintKeyU64("region_refill_bytes", s.region_refill_bytes);
+	PrintKeyU64("region_refill_failures", s.region_refill_failures);
+	PrintKeyU64("region_upstream_failures", s.region_upstream_failures);
+	PrintKeyU64("region_chunk_bytes_high_water", s.region_chunk_bytes_high_water);
 
 	std::ostringstream summary;
 	summary << std::fixed << std::setprecision(3);

@@ -23,7 +23,9 @@ public:
 	explicit VectorListBuffer(capacity_t capacity, const LogicalType &list_type,
 	                          capacity_t child_capacity = capacity_t(STANDARD_VECTOR_SIZE));
 	explicit VectorListBuffer(data_ptr_t data, count_t count, const Vector &vector);
+	VectorListBuffer(data_ptr_t data, count_t count, const Vector &vector, optional_ptr<Allocator> allocator);
 	explicit VectorListBuffer(data_ptr_t data, count_t count, const VectorListBuffer &parent);
+	VectorListBuffer(data_ptr_t data, count_t count, const VectorListBuffer &parent, optional_ptr<Allocator> allocator);
 	explicit VectorListBuffer(AllocatedData allocated_data, count_t count, const VectorListBuffer &parent);
 	explicit VectorListBuffer(AllocatedData allocated_data, count_t count, VectorListBuffer &parent);
 	~VectorListBuffer() override;

@@ -24,6 +24,7 @@ struct ResizeInfo;
 struct UnifiedVectorFormat;
 class VectorBuffer;
 class Vector;
+class Allocator;
 struct ValidityMask;
 struct SelCache;
 class Serializer;
@@ -94,8 +95,10 @@ private:
 //! The VectorBuffer is a class used by the vector to hold its data
 class VectorBuffer : public enable_buffer_from_this<VectorBuffer> {
 public:
-	explicit VectorBuffer(VectorType vector_type, VectorBufferType type, count_t count_p)
-	    : vector_type(vector_type), buffer_type(type), v_size(count_p) {
+	explicit VectorBuffer(VectorType vector_type, VectorBufferType type, count_t count_p,
+	                      optional_ptr<Allocator> allocator_p = nullptr)
+	    : vector_type(vector_type), buffer_type(type), v_size(count_p),
+	      allocator(allocator_p && allocator_p->IsUmbraQueryAllocator() ? allocator_p : nullptr) {
 	}
 	virtual ~VectorBuffer() {
 	}
@@ -142,7 +145,7 @@ public:
 	}
 
 	virtual optional_ptr<Allocator> GetAllocator() const {
-		return nullptr;
+		return allocator;
 	}
 
 	static buffer_ptr<VectorBuffer> CreateStandardVector(PhysicalType type,
@@ -242,6 +245,7 @@ protected:
 	VectorBufferType buffer_type;
 	buffer_ptr<AuxiliaryDataSet> auxiliary_data;
 	idx_t v_size;
+	optional_ptr<Allocator> allocator;
 
 public:
 	template <class TARGET>

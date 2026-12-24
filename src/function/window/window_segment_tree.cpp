@@ -182,7 +182,8 @@ WindowSegmentTreePart::WindowSegmentTreePart(ArenaAllocator &allocator, const Ag
       statel(LogicalType::POINTER), statef(LogicalType::POINTER), flush_count(0), live_count(0) {
 	auto &inputs = cursor->chunk;
 	if (inputs.ColumnCount() > 0) {
-		leaves.Initialize(Allocator::DefaultAllocator(), inputs.GetTypes());
+		auto &underlying = allocator.GetUnderlyingAllocator();
+		leaves.Initialize(underlying.IsUmbraQueryAllocator() ? underlying : Allocator::DefaultAllocator(), inputs.GetTypes());
 		filter_sel.Initialize();
 	}
 

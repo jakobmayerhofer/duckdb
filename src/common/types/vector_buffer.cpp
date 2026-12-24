@@ -266,7 +266,8 @@ buffer_ptr<VectorBuffer> VectorBuffer::SliceInternal(const LogicalType &type, id
 	// we can slice the data directly only for standard vectors
 	// for non-flat vectors slice using a selection vector instead
 	idx_t count = end - offset;
-	SelectionVector sel(count);
+	auto allocator = GetAllocator();
+	SelectionVector sel = allocator ? SelectionVector(*allocator, count) : SelectionVector(count);
 	for (idx_t i = 0; i < count; i++) {
 		sel.set_index(i, offset + i);
 	}

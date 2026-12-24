@@ -15,6 +15,7 @@
 
 namespace umbra_allocator {
 class MemorySource;
+struct MemoryRegionStats;
 }
 
 namespace duckdb {
@@ -56,7 +57,30 @@ struct UmbraBufferAllocatorStats {
 	uint64_t buffer_splits = 0;
 	uint64_t buffer_merges = 0;
 	uint64_t buffer_lock_contentions = 0;
+
+	// Aggregated MemoryRegion statistics (summed when query regions are destroyed).
+	uint64_t region_allocation_requests = 0;
+	uint64_t region_allocation_failures = 0;
+	uint64_t region_requested_bytes = 0;
+	uint64_t region_returned_bytes = 0;
+	uint64_t region_deallocation_requests = 0;
+	uint64_t region_deallocated_bytes = 0;
+	uint64_t region_small_allocations = 0;
+	uint64_t region_large_allocations = 0;
+	uint64_t region_local_free_list_hits = 0;
+	uint64_t region_local_range_cache_hits = 0;
+	uint64_t region_slow_path_allocations = 0;
+	uint64_t region_slow_path_deallocations = 0;
+	uint64_t region_refills = 0;
+	uint64_t region_refill_bytes = 0;
+	uint64_t region_refill_failures = 0;
+	uint64_t region_upstream_failures = 0;
+	uint64_t region_chunk_bytes_high_water = 0;
 };
+
+//! Process-wide benchmark override for the Umbra MemoryBuffer base page size (0 = default 64 KiB).
+void SetUmbraBufferAllocatorPageSize(idx_t page_size);
+idx_t GetUmbraBufferAllocatorPageSize();
 
 //! Owns the single database-wide Umbra MemoryBuffer and its lazy page budget accounting.
 class UmbraBufferAllocatorBacking {
@@ -64,7 +88,7 @@ public:
 	using ReserveBudgetFunction = std::function<bool(idx_t)>;
 
 	UmbraBufferAllocatorBacking(idx_t configured_arena_memory, ReserveBudgetFunction reserve_budget,
-	                            bool track_stats = true);
+	                            bool track_stats = true, idx_t page_size = 0);
 	~UmbraBufferAllocatorBacking();
 
 	UmbraBufferAllocatorBacking(const UmbraBufferAllocatorBacking &) = delete;
@@ -83,6 +107,7 @@ public:
 	void RecordReallocation(idx_t copied_bytes) noexcept;
 	void RecordRegionCreated() noexcept;
 	void RecordRegionRetired(bool deferred) noexcept;
+	void RecordRegionStats(const umbra_allocator::MemoryRegionStats &stats) noexcept;
 
 	UmbraBufferAllocatorStats GetStats() const;
 
@@ -91,10 +116,9 @@ private:
 	unique_ptr<Impl> impl_;
 };
 
-//! Query-scoped Umbra memory handle. Owns one MemoryRegion and the handle-bound allocator views
-//! used by the query. Allocations are freed directly through this handle; no ownership lookup is
-//! needed. The lifetime assumption is that all query allocations are freed before the handle is
-//! destroyed.
+//! Connection-lifetime Umbra memory handle. Owns one MemoryRegion and the handle-bound allocator
+//! views used by queries on the connection. Allocations are freed directly through this handle;
+//! no ownership lookup is needed. The region stays warm across queries until the connection closes.
 class UmbraQueryMemoryHandle {
 public:
 	UmbraQueryMemoryHandle(StandardBufferManager &manager, UmbraBufferAllocatorBacking &backing, Allocator &fallback);
@@ -114,6 +138,8 @@ public:
 
 	Allocator &GetAllocator();
 	BufferAllocator &GetBufferAllocator();
+	//! Flush accumulated MemoryRegion diagnostics into the database counters (tracking only).
+	void FlushStats() noexcept;
 	UmbraBufferAllocatorStats GetStats() const;
 
 private:

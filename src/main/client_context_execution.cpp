@@ -33,16 +33,18 @@
 
 namespace duckdb {
 
-UmbraQueryMemoryGuard::UmbraQueryMemoryGuard(Context &context_p) : context(context_p) {
-	memory = context.CreateUmbraQueryMemory();
-	if (memory) {
-		context.SetActiveUmbraQueryMemory(memory.get());
+UmbraQueryMemoryGuard::UmbraQueryMemoryGuard(Context &context_p)
+    : context(context_p), previous(context_p.GetActiveUmbraQueryMemory()) {
+	if (auto *memory = context.GetOrCreateConnectionUmbraQueryMemory()) {
+		context.SetActiveUmbraQueryMemory(memory);
 	}
 }
 
 UmbraQueryMemoryGuard::~UmbraQueryMemoryGuard() {
-	context.SetActiveUmbraQueryMemory(nullptr);
-	memory.reset();
+	if (auto *memory = context.GetActiveUmbraQueryMemory()) {
+		memory->FlushStats();
+	}
+	context.SetActiveUmbraQueryMemory(previous);
 }
 
 ActiveQueryContext::ActiveQueryContext(PreprocessedStatement statements_p, BlockAllocator &allocator,

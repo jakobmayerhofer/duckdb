@@ -39,7 +39,9 @@ idx_t IEJoinUnion::AppendKey(ExecutionContext &context, InterruptState &interrup
 
 	DataChunk keys;
 	DataChunk payload;
-	keys.Initialize(Allocator::DefaultAllocator(), types);
+	auto &context_allocator = Allocator::Get(context.client);
+	auto &allocator = context_allocator.IsUmbraQueryAllocator() ? context_allocator : Allocator::DefaultAllocator();
+	keys.Initialize(allocator, types);
 
 	OperatorSinkInput sink {*marked.global_sink, *local_sort_state, interrupt};
 	idx_t inserted = 0;

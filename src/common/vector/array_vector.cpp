@@ -79,7 +79,9 @@ void VectorArrayBuffer::VerifyInternal(const LogicalType &type, const SelectionV
 			selected_child_count += array_size;
 		}
 	}
-	SelectionVector child_sel(selected_child_count);
+	auto allocator = GetAllocator();
+	SelectionVector child_sel =
+	    allocator ? SelectionVector(*allocator, selected_child_count) : SelectionVector(selected_child_count);
 	idx_t child_count = 0;
 	for (idx_t i = 0; i < count; i++) {
 		auto oidx = sel.get_index(i);
@@ -108,7 +110,9 @@ buffer_ptr<VectorBuffer> VectorArrayBuffer::FlattenSliceInternal(const LogicalTy
 	auto target_child_size = count * array_size;
 	auto child_result = make_uniq<Vector>(Vector::Ref(*child));
 
-	SelectionVector child_sel(target_child_size);
+	auto allocator = GetAllocator();
+	SelectionVector child_sel = allocator ? SelectionVector(*allocator, target_child_size)
+	                                      : SelectionVector(target_child_size);
 	for (idx_t array_idx = 0; array_idx < count; array_idx++) {
 		auto src_array_idx = sel.get_index(array_idx);
 		for (idx_t elem_idx = 0; elem_idx < array_size; elem_idx++) {
@@ -194,7 +198,9 @@ void VectorArrayBuffer::CopyInternal(const Vector &source, const SelectionVector
 	auto &source_child = ArrayVector::GetChild(source);
 
 	// Create a selection vector for the child elements
-	SelectionVector child_sel(copy_count * array_size);
+	auto allocator = GetAllocator();
+	SelectionVector child_sel = allocator ? SelectionVector(*allocator, copy_count * array_size)
+	                                      : SelectionVector(copy_count * array_size);
 	for (idx_t i = 0; i < copy_count; i++) {
 		auto source_idx = source_sel.get_index(source_offset + i);
 		for (idx_t j = 0; j < array_size; j++) {

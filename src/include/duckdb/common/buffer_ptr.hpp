@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "duckdb/common/allocator.hpp"
 #include "duckdb/common/memory_safety.hpp"
 
 #include <atomic>
@@ -24,6 +25,8 @@ template <class T>
 class enable_buffer_from_this;
 template <class T, class... ARGS>
 buffer_ptr<T> make_buffer(ARGS &&...args);
+template <class T, class... ARGS>
+buffer_ptr<T> make_buffer_with_allocator(optional_ptr<Allocator> allocator, ARGS &&...args);
 
 namespace buffer_ptr_detail {
 
@@ -62,13 +65,22 @@ struct ControlBlock {
 template <class T>
 struct Allocation : ControlBlock {
 	template <class... ARGS>
-	explicit Allocation(ARGS &&...args) : ControlBlock(Destroy), value(std::forward<ARGS>(args)...) {
+	explicit Allocation(Allocator *allocator_p, ARGS &&...args)
+	    : ControlBlock(Destroy), allocator(allocator_p), value(std::forward<ARGS>(args)...) {
 	}
 
 	static void Destroy(ControlBlock *block) {
-		delete static_cast<Allocation *>(block);
+		auto *allocation = static_cast<Allocation *>(block);
+		auto *allocator = allocation->allocator;
+		if (!allocator) {
+			delete allocation;
+			return;
+		}
+		allocation->~Allocation();
+		allocator->FreeData(reinterpret_cast<data_ptr_t>(allocation), sizeof(Allocation));
 	}
 
+	Allocator *allocator;
 	T value;
 };
 
@@ -170,6 +182,8 @@ private:
 	friend class enable_buffer_from_this;
 	template <class U, class... ARGS>
 	friend buffer_ptr<U> make_buffer(ARGS &&...args);
+	template <class U, class... ARGS>
+	friend buffer_ptr<U> make_buffer_with_allocator(optional_ptr<Allocator> allocator, ARGS &&...args);
 
 	buffer_ptr(T *ptr_p, buffer_ptr_detail::ControlBlock *control_p) noexcept : ptr(ptr_p), control(control_p) {
 	}
@@ -269,11 +283,23 @@ private:
 };
 
 template <class T, class... ARGS>
-buffer_ptr<T> make_buffer(ARGS &&...args) { // NOLINT: mimic std casing
-	auto allocation = new buffer_ptr_detail::Allocation<T>(std::forward<ARGS>(args)...);
+buffer_ptr<T> make_buffer_with_allocator(optional_ptr<Allocator> allocator, ARGS &&...args) { // NOLINT: mimic std casing
+	auto *allocator_ptr = allocator ? allocator.get() : nullptr;
+	buffer_ptr_detail::Allocation<T> *allocation;
+	if (allocator_ptr && allocator_ptr->IsUmbraQueryAllocator()) {
+		auto data = allocator_ptr->AllocateData(sizeof(buffer_ptr_detail::Allocation<T>));
+		allocation = new (data) buffer_ptr_detail::Allocation<T>(allocator_ptr, std::forward<ARGS>(args)...);
+	} else {
+		allocation = new buffer_ptr_detail::Allocation<T>(nullptr, std::forward<ARGS>(args)...);
+	}
 	buffer_ptr<T> result(&allocation->value, allocation);
 	result.EnableOwner(&allocation->value);
 	return result;
+}
+
+template <class T, class... ARGS>
+buffer_ptr<T> make_buffer(ARGS &&...args) { // NOLINT: mimic std casing
+	return make_buffer_with_allocator<T>(nullptr, std::forward<ARGS>(args)...);
 }
 
 } // namespace duckdb

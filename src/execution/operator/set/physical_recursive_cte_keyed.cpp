@@ -471,7 +471,8 @@ void RecursiveCTEFinalizedValues::MaybeCompact(GroupedAggregateHashTable &target
 	auto key_types = target.GetLayout().GetTypes();
 	key_types.pop_back();
 	DataChunk keys;
-	keys.Initialize(Allocator::DefaultAllocator(), key_types);
+	auto &heap_allocator = string_heap->GetAllocator().GetUnderlyingAllocator();
+	keys.Initialize(heap_allocator.IsUmbraQueryAllocator() ? heap_allocator : Allocator::DefaultAllocator(), key_types);
 	target.InitializeScan(scan_state);
 	while (target.ScanGroups(scan_state, keys)) {
 		const auto row_count = keys.size();
@@ -589,10 +590,12 @@ RecursiveCTEKeyedState::RecursiveCTEKeyedState(ClientContext &context, const Phy
 		preaggregation_hasher = make_uniq<ChunkHasher>(context, op.hash_key_types);
 		preaggregation_hashes.Initialize();
 	}
-	distinct_rows.Initialize(Allocator::DefaultAllocator(), op.hash_key_types);
-	update_rows.Initialize(Allocator::DefaultAllocator(), op.internal_types);
-	source_distinct_rows.Initialize(Allocator::DefaultAllocator(), op.hash_key_types);
-	source_aggregate_rows.Initialize(Allocator::DefaultAllocator(), op.aggregate_types);
+	auto &context_allocator = Allocator::Get(context);
+	auto &allocator = context_allocator.IsUmbraQueryAllocator() ? context_allocator : Allocator::DefaultAllocator();
+	distinct_rows.Initialize(allocator, op.hash_key_types);
+	update_rows.Initialize(allocator, op.internal_types);
+	source_distinct_rows.Initialize(allocator, op.hash_key_types);
+	source_aggregate_rows.Initialize(allocator, op.aggregate_types);
 	InitializeIntermediateAppend();
 	op.working_table->InitializeAppend(working_append_state);
 }

@@ -404,12 +404,12 @@ BufferAllocator &Context::GetQueryBufferAllocator() {
 	return manager.GetBufferAllocator();
 }
 
-unique_ptr<UmbraQueryMemoryHandle> Context::CreateUmbraQueryMemory() {
-	if (!umbra_backing) {
-		return nullptr;
+UmbraQueryMemoryHandle *Context::GetOrCreateConnectionUmbraQueryMemory() {
+	if (!connection_query_memory && umbra_backing) {
+		auto &manager = static_cast<StandardBufferManager &>(db.GetBufferManager());
+		connection_query_memory = make_uniq<UmbraQueryMemoryHandle>(manager, *umbra_backing, Allocator::Get(db));
 	}
-	auto &manager = static_cast<StandardBufferManager &>(db.GetBufferManager());
-	return make_uniq<UmbraQueryMemoryHandle>(manager, *umbra_backing, Allocator::Get(db));
+	return connection_query_memory.get();
 }
 
 } // namespace duckdb

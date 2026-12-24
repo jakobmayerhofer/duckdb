@@ -23,8 +23,8 @@ class QueryResult;
 class Context;
 class UmbraQueryMemoryHandle;
 
-//! Owns the query-scoped Umbra memory handle and clears the context's active handle last, after
-//! query-owned state has been destroyed.
+//! Makes the connection-lifetime Umbra memory handle active for a query and clears it after
+//! query-owned state has been destroyed. The handle itself is owned by the client Context.
 class UmbraQueryMemoryGuard {
 public:
 	explicit UmbraQueryMemoryGuard(Context &context_p);
@@ -34,7 +34,7 @@ public:
 
 private:
 	Context &context;
-	unique_ptr<UmbraQueryMemoryHandle> memory;
+	UmbraQueryMemoryHandle *previous = nullptr;
 };
 
 //! The user statement a connection runs, from its submission until a call ends it. A statement that expands into

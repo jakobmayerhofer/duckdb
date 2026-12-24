@@ -34,11 +34,15 @@ public:
 //! The DictionaryBuffer holds a selection vector and a reference to a DictionaryEntry
 class DictionaryBuffer : public VectorBuffer {
 public:
-	explicit DictionaryBuffer(const SelectionVector &sel, idx_t sel_count, buffer_ptr<DictionaryEntry> entry_p);
-	explicit DictionaryBuffer(buffer_ptr<SelectionData> data, idx_t sel_count, buffer_ptr<DictionaryEntry> entry_p);
-	explicit DictionaryBuffer(const SelectionVector &sel, idx_t sel_count);
-	explicit DictionaryBuffer(buffer_ptr<SelectionData> data, idx_t sel_count);
-	explicit DictionaryBuffer(idx_t count = STANDARD_VECTOR_SIZE);
+	explicit DictionaryBuffer(const SelectionVector &sel, idx_t sel_count, buffer_ptr<DictionaryEntry> entry_p,
+	                          optional_ptr<Allocator> allocator = nullptr);
+	explicit DictionaryBuffer(buffer_ptr<SelectionData> data, idx_t sel_count, buffer_ptr<DictionaryEntry> entry_p,
+	                          optional_ptr<Allocator> allocator = nullptr);
+	explicit DictionaryBuffer(const SelectionVector &sel, idx_t sel_count,
+	                          optional_ptr<Allocator> allocator = nullptr);
+	explicit DictionaryBuffer(buffer_ptr<SelectionData> data, idx_t sel_count,
+	                          optional_ptr<Allocator> allocator = nullptr);
+	explicit DictionaryBuffer(idx_t count = STANDARD_VECTOR_SIZE, optional_ptr<Allocator> allocator = nullptr);
 
 public:
 	idx_t Capacity() const override {

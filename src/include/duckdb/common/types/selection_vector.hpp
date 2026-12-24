@@ -22,6 +22,7 @@ class VectorBuffer;
 
 struct SelectionData {
 	DUCKDB_API explicit SelectionData(idx_t count);
+	DUCKDB_API SelectionData(Allocator &allocator, idx_t count);
 
 	AllocatedData owned_data;
 };
@@ -35,8 +36,17 @@ struct SelectionVector {
 	explicit SelectionVector(idx_t count) {
 		Initialize(count);
 	}
+	SelectionVector(Allocator &allocator, idx_t count) {
+		Initialize(allocator, count);
+	}
 	SelectionVector(idx_t start, idx_t count) {
 		Initialize(MaxValue<idx_t>(count, STANDARD_VECTOR_SIZE));
+		for (idx_t i = 0; i < count; i++) {
+			set_index(i, start + i);
+		}
+	}
+	SelectionVector(Allocator &allocator, idx_t start, idx_t count) {
+		Initialize(allocator, MaxValue<idx_t>(count, STANDARD_VECTOR_SIZE));
 		for (idx_t i = 0; i < count; i++) {
 			set_index(i, start + i);
 		}
@@ -72,6 +82,16 @@ public:
 	static SelectionVector Incremental(idx_t count) {
 		return Incremental(0ULL, count);
 	}
+	static SelectionVector Incremental(Allocator &allocator, idx_t start, idx_t count) {
+		SelectionVector result(allocator, MaxValue<idx_t>(count, STANDARD_VECTOR_SIZE));
+		for (idx_t i = 0; i < count; i++) {
+			result.set_index(i, start + i);
+		}
+		return result;
+	}
+	static SelectionVector Incremental(Allocator &allocator, idx_t count) {
+		return Incremental(allocator, 0ULL, count);
+	}
 	static idx_t Inverted(const SelectionVector &src, SelectionVector &dst, idx_t source_size, idx_t count) {
 		idx_t src_idx = 0;
 		idx_t dst_idx = 0;
@@ -100,6 +120,11 @@ public:
 	}
 	void Initialize(idx_t count = STANDARD_VECTOR_SIZE) {
 		selection_data = make_buffer<SelectionData>(count);
+		sel_vector = reinterpret_cast<sel_t *>(selection_data->owned_data.get());
+		capacity = count;
+	}
+	void Initialize(Allocator &allocator, idx_t count = STANDARD_VECTOR_SIZE) {
+		selection_data = make_buffer_with_allocator<SelectionData>(allocator, allocator, count);
 		sel_vector = reinterpret_cast<sel_t *>(selection_data->owned_data.get());
 		capacity = count;
 	}

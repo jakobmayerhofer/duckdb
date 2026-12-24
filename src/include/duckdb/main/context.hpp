@@ -117,7 +117,8 @@ public:
 	void SetActiveUmbraQueryMemory(UmbraQueryMemoryHandle *memory) noexcept {
 		active_query_memory = memory;
 	}
-	unique_ptr<UmbraQueryMemoryHandle> CreateUmbraQueryMemory();
+	//! Lazily returns the connection-lifetime Umbra memory handle (nullptr when Umbra is disabled).
+	UmbraQueryMemoryHandle *GetOrCreateConnectionUmbraQueryMemory();
 
 	//! Context-bound query allocators (fallback to database allocators when Umbra is disabled or no query is active).
 	Allocator &GetQueryAllocator();
@@ -127,6 +128,9 @@ private:
 	DatabaseInstance &db;
 	//! Back reference to the owning client context
 	optional_ptr<ClientContext> context;
+	//! Connection-lifetime Umbra memory. Declared before client-owned state so allocators
+	//! outlive any objects destroyed during Context teardown.
+	unique_ptr<UmbraQueryMemoryHandle> connection_query_memory;
 	unique_ptr<ClientConfig> config;
 	shared_ptr<Logger> logger;
 	shared_ptr<QueryProfiler> profiler;
@@ -134,7 +138,7 @@ private:
 	unique_ptr<FileSystem> client_file_system;
 	//! The buffer manager wrapper of the services
 	unique_ptr<BufferManager> buffer_manager;
-	//! Umbra database backing and the active query-scoped memory handle
+	//! Umbra database backing and active-query view
 	UmbraBufferAllocatorBacking *umbra_backing = nullptr;
 	UmbraQueryMemoryHandle *active_query_memory = nullptr;
 };

@@ -7,8 +7,13 @@
 
 namespace duckdb {
 
-SelectionData::SelectionData(idx_t count) {
-	owned_data = Allocator::DefaultAllocator().Allocate(MaxValue<idx_t>(count, 1) * sizeof(sel_t));
+SelectionData::SelectionData(idx_t count) : SelectionData(Allocator::DefaultAllocator(), count) {
+}
+
+SelectionData::SelectionData(Allocator &allocator, idx_t count) {
+	auto &effective_allocator =
+	    allocator.IsUmbraQueryAllocator() ? allocator : Allocator::DefaultAllocator();
+	owned_data = effective_allocator.Allocate(MaxValue<idx_t>(count, 1) * sizeof(sel_t));
 #ifdef DEBUG
 	auto data_ptr = reinterpret_cast<sel_t *>(owned_data.get());
 	for (idx_t i = 0; i < count; i++) {
@@ -197,7 +202,13 @@ static void ComposeSelection(const SelectionVector &source, const SelectionVecto
 }
 
 buffer_ptr<SelectionData> SelectionVector::Slice(const SelectionVector &sel, idx_t count) const {
-	auto data = make_buffer<SelectionData>(count);
+	buffer_ptr<SelectionData> data;
+	auto allocator = selection_data ? selection_data->owned_data.GetAllocator() : nullptr;
+	if (allocator && allocator->IsUmbraQueryAllocator()) {
+		data = make_buffer_with_allocator<SelectionData>(allocator, *allocator, count);
+	} else {
+		data = make_buffer<SelectionData>(count);
+	}
 	auto result_ptr = reinterpret_cast<sel_t *>(data->owned_data.get());
 	ComposeSelection(*this, sel, result_ptr, count);
 	return data;

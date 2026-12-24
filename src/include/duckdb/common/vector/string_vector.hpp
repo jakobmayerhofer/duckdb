@@ -30,6 +30,7 @@ public:
 	VectorStringBuffer(AllocatedData allocation, capacity_t capacity);
 	explicit VectorStringBuffer(capacity_t capacity);
 	explicit VectorStringBuffer(data_ptr_t data_ptr_p, count_t count);
+	VectorStringBuffer(data_ptr_t data_ptr_p, count_t count, optional_ptr<Allocator> allocator);
 	explicit VectorStringBuffer(AllocatedData &&data_p, count_t count);
 	VectorStringBuffer(AllocatedData &&data_p, count_t count, const VectorStringBuffer &other);
 

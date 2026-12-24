@@ -269,7 +269,9 @@ void Vector::Dictionary(buffer_ptr<DictionaryEntry> reusable_dict, const Selecti
 		throw InternalException("Struct vectors cannot be dictionaries");
 	}
 	D_ASSERT(type == reusable_dict->data.GetType());
-	buffer = make_buffer<DictionaryBuffer>(sel, sel_count, std::move(reusable_dict));
+	auto allocator = reusable_dict->data.GetBufferRef() ? reusable_dict->data.GetBufferRef()->GetAllocator() : nullptr;
+	buffer = make_buffer_with_allocator<DictionaryBuffer>(allocator, sel, sel_count, std::move(reusable_dict),
+	                                                       allocator);
 }
 
 void Vector::Initialize(VectorDataInitialization data_initialize, idx_t capacity_p) {

@@ -20,7 +20,8 @@ public:
 			auto &child_type = ListType::GetChildType(type);
 			child_caches.push_back(make_uniq<VectorCacheEntry>(allocator, child_type, capacity));
 			auto child_vector = make_uniq<Vector>(child_type, nullptr);
-			buffer = make_buffer<VectorListBuffer>(AllocatedData(allocator), capacity, std::move(child_vector));
+			buffer = make_buffer_with_allocator<VectorListBuffer>(allocator, AllocatedData(allocator), capacity,
+			                                                      std::move(child_vector));
 			break;
 		}
 		case PhysicalType::ARRAY: {
@@ -28,7 +29,8 @@ public:
 			auto array_size = ArrayType::GetSize(type);
 			child_caches.push_back(make_uniq<VectorCacheEntry>(allocator, child_type, array_size * capacity));
 			auto child_vector = make_uniq<Vector>(child_type, nullptr);
-			buffer = make_buffer<VectorArrayBuffer>(std::move(child_vector), array_size, capacity);
+			buffer = make_buffer_with_allocator<VectorArrayBuffer>(allocator, std::move(child_vector), array_size,
+			                                                       capacity);
 			break;
 		}
 		case PhysicalType::STRUCT: {
@@ -38,15 +40,15 @@ public:
 				child_caches.push_back(make_uniq<VectorCacheEntry>(allocator, child_type.second, capacity));
 				children.emplace_back(child_type.second, nullptr);
 			}
-			buffer = make_buffer<VectorStructBuffer>(std::move(children), capacity);
+			buffer = make_buffer_with_allocator<VectorStructBuffer>(allocator, std::move(children), capacity);
 			break;
 		}
 		case PhysicalType::VARCHAR:
-			buffer = make_buffer<VectorStringBuffer>(AllocatedData(allocator), capacity);
+			buffer = make_buffer_with_allocator<VectorStringBuffer>(allocator, AllocatedData(allocator), capacity);
 			break;
 		default:
-			buffer =
-			    make_buffer<StandardVectorBuffer>(AllocatedData(allocator), capacity, GetTypeIdSize(internal_type));
+			buffer = make_buffer_with_allocator<StandardVectorBuffer>(allocator, AllocatedData(allocator), capacity,
+			                                                         GetTypeIdSize(internal_type));
 			break;
 		}
 	}

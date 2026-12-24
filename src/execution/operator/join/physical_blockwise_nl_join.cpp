@@ -115,7 +115,9 @@ unique_ptr<OperatorState> PhysicalBlockwiseNLJoin::GetOperatorState(ExecutionCon
 		for (auto &type : children[1].get().GetTypes()) {
 			intermediate_types.emplace_back(type);
 		}
-		result->intermediate_chunk.Initialize(Allocator::DefaultAllocator(), intermediate_types);
+		auto &context_allocator = Allocator::Get(context.client);
+		auto &allocator = context_allocator.IsUmbraQueryAllocator() ? context_allocator : Allocator::DefaultAllocator();
+		result->intermediate_chunk.Initialize(allocator, intermediate_types);
 	}
 	if (join_type == JoinType::RIGHT_ANTI || join_type == JoinType::RIGHT_SEMI) {
 		throw NotImplementedException("physical blockwise RIGHT_SEMI/RIGHT_ANTI join not yet implemented");

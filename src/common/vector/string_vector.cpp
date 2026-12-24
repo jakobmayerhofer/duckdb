@@ -42,12 +42,17 @@ VectorStringBuffer::VectorStringBuffer(capacity_t capacity) : StandardVectorBuff
 }
 
 VectorStringBuffer::VectorStringBuffer(data_ptr_t data_ptr_p, count_t count)
-    : StandardVectorBuffer(data_ptr_p, count, sizeof(string_t)) {
+    : VectorStringBuffer(data_ptr_p, count, nullptr) {
+}
+VectorStringBuffer::VectorStringBuffer(data_ptr_t data_ptr_p, count_t count, optional_ptr<Allocator> allocator)
+    : StandardVectorBuffer(data_ptr_p, count, sizeof(string_t), allocator) {
 	buffer_type = VectorBufferType::STRING_BUFFER;
 }
 
 VectorStringBuffer::VectorStringBuffer(AllocatedData &&data_p, count_t count)
-    : StandardVectorBuffer(std::move(data_p), count, sizeof(string_t)), heap(AllocateHeap()) {
+    : StandardVectorBuffer(std::move(data_p), count, sizeof(string_t)) {
+	auto allocator = GetAllocator();
+	heap = allocator && allocator->IsUmbraQueryAllocator() ? AllocateHeap(*allocator) : AllocateHeap();
 	buffer_type = VectorBufferType::STRING_BUFFER;
 }
 
@@ -146,7 +151,8 @@ buffer_ptr<VectorBuffer> VectorStringBuffer::SliceInternal(const LogicalType &ty
 	auto type_size = GetTypeIdSize(type.InternalType());
 	auto offset_ptr = data_ptr ? data_ptr + type_size * offset : nullptr;
 	auto count = count_t(end - offset);
-	auto result = make_buffer<VectorStringBuffer>(offset_ptr, count);
+	auto allocator = GetAllocator();
+	auto result = make_buffer_with_allocator<VectorStringBuffer>(allocator, offset_ptr, count, allocator);
 	result->GetValidityMask().Slice(validity, offset, count);
 	result->AddAuxiliaryData(make_uniq<VectorBufferHolder>(buffer_from_this()));
 	return result;
@@ -154,7 +160,9 @@ buffer_ptr<VectorBuffer> VectorStringBuffer::SliceInternal(const LogicalType &ty
 
 buffer_ptr<VectorBuffer> VectorStringBuffer::ConstantSliceInternal(const LogicalType &type, count_t count) {
 	// a constant has one physical entry - the logical count is tracked separately from the physical capacity
-	auto result = make_buffer<VectorStringBuffer>(data_ptr, count_t(1ULL));
+	auto allocator = GetAllocator();
+	auto result =
+	    make_buffer_with_allocator<VectorStringBuffer>(allocator, data_ptr, count_t(1ULL), allocator);
 	result->GetValidityMask().Set(0, validity.RowIsValid(0));
 	result->SetVectorType(VectorType::CONSTANT_VECTOR);
 	result->SetVectorSize(count);
@@ -163,7 +171,7 @@ buffer_ptr<VectorBuffer> VectorStringBuffer::ConstantSliceInternal(const Logical
 }
 
 buffer_ptr<VectorBuffer> VectorStringBuffer::CreateBuffer(AllocatedData &&new_data, count_t count) const {
-	return make_buffer<VectorStringBuffer>(std::move(new_data), count, *this);
+	return make_buffer_with_allocator<VectorStringBuffer>(new_data.GetAllocator(), std::move(new_data), count, *this);
 }
 
 buffer_ptr<VectorBuffer> VectorStringBuffer::FlattenSliceInternal(const LogicalType &type, const SelectionVector &sel,

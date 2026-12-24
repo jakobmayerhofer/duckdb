@@ -11,8 +11,8 @@ StandardVectorBuffer::StandardVectorBuffer(Allocator &allocator, capacity_t capa
 	EnsureDataAllocated();
 }
 StandardVectorBuffer::StandardVectorBuffer(AllocatedData allocation, capacity_t capacity_p, idx_t type_size_p)
-    : VectorBuffer(VectorType::FLAT_VECTOR, VectorBufferType::STANDARD_BUFFER, count_t(0)), data_ptr(nullptr),
-      type_size(type_size_p), capacity(capacity_p), allocated_data(std::move(allocation)) {
+    : VectorBuffer(VectorType::FLAT_VECTOR, VectorBufferType::STANDARD_BUFFER, count_t(0), allocation.GetAllocator()),
+      data_ptr(nullptr), type_size(type_size_p), capacity(capacity_p), allocated_data(std::move(allocation)) {
 	D_ASSERT(!allocated_data.get());
 	validity.Resize(capacity);
 }
@@ -35,14 +35,19 @@ StandardVectorBuffer::StandardVectorBuffer(capacity_t capacity, idx_t type_size_
     : StandardVectorBuffer(Allocator::DefaultAllocator(), capacity, type_size_p) {
 }
 StandardVectorBuffer::StandardVectorBuffer(data_ptr_t data_ptr_p, count_t count, idx_t type_size_p)
-    : VectorBuffer(VectorType::FLAT_VECTOR, VectorBufferType::STANDARD_BUFFER, count), data_ptr(data_ptr_p),
-      type_size(type_size_p), capacity(count) {
+    : StandardVectorBuffer(data_ptr_p, count, type_size_p, nullptr) {
+}
+StandardVectorBuffer::StandardVectorBuffer(data_ptr_t data_ptr_p, count_t count, idx_t type_size_p,
+                                           optional_ptr<Allocator> allocator_p)
+    : VectorBuffer(VectorType::FLAT_VECTOR, VectorBufferType::STANDARD_BUFFER, count, allocator_p),
+      data_ptr(data_ptr_p), type_size(type_size_p), capacity(count) {
 	// the validity capacity must cover all entries, even while no mask is allocated (all-valid data)
 	validity.Resize(capacity);
 }
 StandardVectorBuffer::StandardVectorBuffer(AllocatedData &&data_p, count_t count, idx_t type_size_p)
-    : VectorBuffer(VectorType::FLAT_VECTOR, VectorBufferType::STANDARD_BUFFER, count), data_ptr(data_p.get()),
-      type_size(type_size_p), capacity(data_p.GetSize() / type_size), allocated_data(std::move(data_p)) {
+    : VectorBuffer(VectorType::FLAT_VECTOR, VectorBufferType::STANDARD_BUFFER, count, data_p.GetAllocator()),
+      data_ptr(data_p.get()), type_size(type_size_p), capacity(data_p.GetSize() / type_size),
+      allocated_data(std::move(data_p)) {
 	if (count > capacity) {
 		throw InternalException("Count is out of range for capacity");
 	}
@@ -113,7 +118,9 @@ buffer_ptr<VectorBuffer> StandardVectorBuffer::SliceInternal(const LogicalType &
 	D_ASSERT(end <= capacity);
 	auto count = count_t(end - offset);
 	auto offset_ptr = data_ptr ? data_ptr + type_size * offset : nullptr;
-	auto result = make_buffer<StandardVectorBuffer>(offset_ptr, count, type_size);
+	auto allocator = GetAllocator();
+	auto result =
+	    make_buffer_with_allocator<StandardVectorBuffer>(allocator, offset_ptr, count, type_size, allocator);
 	result->GetValidityMask().Slice(validity, offset, count);
 	result->AddAuxiliaryData(make_uniq<VectorBufferHolder>(buffer_from_this()));
 	return result;
@@ -121,7 +128,9 @@ buffer_ptr<VectorBuffer> StandardVectorBuffer::SliceInternal(const LogicalType &
 
 buffer_ptr<VectorBuffer> StandardVectorBuffer::ConstantSliceInternal(const LogicalType &type, count_t count) {
 	// a constant has one physical entry - the logical count is tracked separately from the physical capacity
-	auto result = make_buffer<StandardVectorBuffer>(data_ptr, count_t(1ULL), type_size);
+	auto allocator = GetAllocator();
+	auto result = make_buffer_with_allocator<StandardVectorBuffer>(allocator, data_ptr, count_t(1ULL), type_size,
+	                                                               allocator);
 	result->GetValidityMask().Set(0, validity.RowIsValid(0));
 	result->SetVectorType(VectorType::CONSTANT_VECTOR);
 	result->SetVectorSize(count);
@@ -156,12 +165,14 @@ buffer_ptr<VectorBuffer> StandardVectorBuffer::SliceInternal(const LogicalType &
 		return SliceInternal(type, idx_t(0), count);
 	}
 	Vector child_vector(type, buffer_from_this());
-	auto entry = make_buffer<DictionaryEntry>(std::move(child_vector));
-	return make_buffer<DictionaryBuffer>(sel, count, std::move(entry));
+	auto allocator = GetAllocator();
+	auto entry = make_buffer_with_allocator<DictionaryEntry>(allocator, std::move(child_vector));
+	return make_buffer_with_allocator<DictionaryBuffer>(allocator, sel, count, std::move(entry), allocator);
 }
 
 buffer_ptr<VectorBuffer> StandardVectorBuffer::CreateBuffer(AllocatedData &&new_data, count_t count) const {
-	return make_buffer<StandardVectorBuffer>(std::move(new_data), count, type_size);
+	return make_buffer_with_allocator<StandardVectorBuffer>(new_data.GetAllocator(), std::move(new_data), count,
+	                                                        type_size);
 }
 
 void StandardVectorBuffer::ReserveInternal(idx_t new_size) {
@@ -538,15 +549,18 @@ void FlatVector::SetData(Vector &vector, data_ptr_t data, count_t count) {
 	}
 	// Preserve the validity mask from the old buffer before replacing it.
 	// FIXME: this can maybe be removed in the future - it seems only the Arrow conversion code relies on this behavior
+	auto old_allocator = vector.GetBufferRef() ? vector.GetBufferRef()->GetAllocator() : nullptr;
 	auto old_validity = vector.Buffer().GetValidityMask();
 	if (vector.GetType().InternalType() == PhysicalType::LIST) {
 		auto &current_buffer = vector.BufferMutable().Cast<VectorListBuffer>();
-		vector.SetBuffer(make_buffer<VectorListBuffer>(data, count, current_buffer.GetChild()));
+		vector.SetBuffer(make_buffer_with_allocator<VectorListBuffer>(old_allocator, data, count,
+		                                                              current_buffer.GetChild(), old_allocator));
 	} else if (vector.GetType().InternalType() == PhysicalType::VARCHAR) {
-		vector.SetBuffer(make_buffer<VectorStringBuffer>(data, count));
+		vector.SetBuffer(make_buffer_with_allocator<VectorStringBuffer>(old_allocator, data, count, old_allocator));
 	} else {
 		auto type_size = GetTypeIdSize(vector.GetType().InternalType());
-		vector.SetBuffer(make_buffer<StandardVectorBuffer>(data, count, type_size));
+		vector.SetBuffer(make_buffer_with_allocator<StandardVectorBuffer>(old_allocator, data, count, type_size,
+		                                                                  old_allocator));
 	}
 	vector.BufferMutable().GetValidityMask() = std::move(old_validity);
 	// set the size of the new buffer so child->size() works for list parents using GetChildSize()

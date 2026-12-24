@@ -22,6 +22,20 @@ namespace duckdb {
 
 namespace {
 
+std::atomic<idx_t> g_umbra_buffer_allocator_page_size {0};
+
+}
+
+void SetUmbraBufferAllocatorPageSize(idx_t page_size) {
+	g_umbra_buffer_allocator_page_size.store(page_size, std::memory_order_relaxed);
+}
+
+idx_t GetUmbraBufferAllocatorPageSize() {
+	return g_umbra_buffer_allocator_page_size.load(std::memory_order_relaxed);
+}
+
+namespace {
+
 //! Lazy page budget wrapper over the single database MemoryBuffer. Each base page is charged
 //! against DuckDB's total budget the first time it is handed out and remains charged until the
 //! arena is destroyed (MemoryBuffer never returns pages to the OS).
@@ -152,6 +166,7 @@ struct UmbraBufferAllocatorBacking::Impl {
 	std::unique_ptr<umbra_allocator::MemoryBuffer> buffer;
 	std::unique_ptr<BudgetedMemorySource> budget_source;
 	idx_t configured_arena_memory = 0;
+	idx_t configured_page_size = 0;
 	ReserveBudgetFunction reserve_budget;
 	bool track_stats = true;
 
@@ -166,9 +181,27 @@ struct UmbraBufferAllocatorBacking::Impl {
 	std::atomic<uint64_t> query_regions_retired {0};
 	std::atomic<uint64_t> query_regions_deferred {0};
 
-	explicit Impl(idx_t arena_memory_p, ReserveBudgetFunction reserve_p, bool track_stats_p)
-	    : configured_arena_memory(arena_memory_p), reserve_budget(std::move(reserve_p)),
-	      track_stats(track_stats_p) {
+	std::atomic<uint64_t> region_allocation_requests {0};
+	std::atomic<uint64_t> region_allocation_failures {0};
+	std::atomic<uint64_t> region_requested_bytes {0};
+	std::atomic<uint64_t> region_returned_bytes {0};
+	std::atomic<uint64_t> region_deallocation_requests {0};
+	std::atomic<uint64_t> region_deallocated_bytes {0};
+	std::atomic<uint64_t> region_small_allocations {0};
+	std::atomic<uint64_t> region_large_allocations {0};
+	std::atomic<uint64_t> region_local_free_list_hits {0};
+	std::atomic<uint64_t> region_local_range_cache_hits {0};
+	std::atomic<uint64_t> region_slow_path_allocations {0};
+	std::atomic<uint64_t> region_slow_path_deallocations {0};
+	std::atomic<uint64_t> region_refills {0};
+	std::atomic<uint64_t> region_refill_bytes {0};
+	std::atomic<uint64_t> region_refill_failures {0};
+	std::atomic<uint64_t> region_upstream_failures {0};
+	std::atomic<uint64_t> region_chunk_bytes_high_water {0};
+
+	explicit Impl(idx_t arena_memory_p, ReserveBudgetFunction reserve_p, bool track_stats_p, idx_t page_size_p)
+	    : configured_arena_memory(arena_memory_p), configured_page_size(page_size_p),
+	      reserve_budget(std::move(reserve_p)), track_stats(track_stats_p) {
 	}
 
 	bool EnsureInitialized() {
@@ -192,9 +225,11 @@ struct UmbraBufferAllocatorBacking::Impl {
 			state.store(2, std::memory_order_release);
 			return false;
 		}
+		const uint64_t page_size =
+		    configured_page_size ? static_cast<uint64_t>(configured_page_size)
+		                         : umbra_allocator::MemoryBuffer::defaultPageSize;
 		auto new_buffer = std::make_unique<umbra_allocator::MemoryBuffer>(
-		    static_cast<uint64_t>(configured_arena_memory), umbra_allocator::MemoryBuffer::defaultPageSize,
-		    track_stats);
+		    static_cast<uint64_t>(configured_arena_memory), page_size, track_stats);
 		if (!new_buffer->isInitialized()) {
 			state.store(2, std::memory_order_release);
 			return false;
@@ -209,8 +244,9 @@ struct UmbraBufferAllocatorBacking::Impl {
 
 UmbraBufferAllocatorBacking::UmbraBufferAllocatorBacking(idx_t configured_arena_memory,
                                                          ReserveBudgetFunction reserve_budget,
-                                                         bool track_stats)
-    : impl_(new Impl(configured_arena_memory, std::move(reserve_budget), track_stats)) {
+                                                         bool track_stats, idx_t page_size)
+    : impl_(new Impl(configured_arena_memory, std::move(reserve_budget), track_stats,
+	                 page_size ? page_size : GetUmbraBufferAllocatorPageSize())) {
 }
 
 UmbraBufferAllocatorBacking::~UmbraBufferAllocatorBacking() = default;
@@ -272,6 +308,36 @@ void UmbraBufferAllocatorBacking::RecordRegionRetired(bool deferred) noexcept {
 	}
 }
 
+void UmbraBufferAllocatorBacking::RecordRegionStats(const umbra_allocator::MemoryRegionStats &s) noexcept {
+	if (!impl_ || !impl_->track_stats) {
+		return;
+	}
+	auto add = [&](std::atomic<uint64_t> &target, uint64_t value) {
+		target.fetch_add(value, std::memory_order_relaxed);
+	};
+	add(impl_->region_allocation_requests, s.allocation_requests);
+	add(impl_->region_allocation_failures, s.allocation_failures);
+	add(impl_->region_requested_bytes, s.requested_bytes);
+	add(impl_->region_returned_bytes, s.returned_bytes);
+	add(impl_->region_deallocation_requests, s.deallocation_requests);
+	add(impl_->region_deallocated_bytes, s.deallocated_bytes);
+	add(impl_->region_small_allocations, s.small_allocations);
+	add(impl_->region_large_allocations, s.large_allocations);
+	add(impl_->region_local_free_list_hits, s.local_free_list_hits);
+	add(impl_->region_local_range_cache_hits, s.local_range_cache_hits);
+	add(impl_->region_slow_path_allocations, s.slow_path_allocations);
+	add(impl_->region_slow_path_deallocations, s.slow_path_deallocations);
+	add(impl_->region_refills, s.refills);
+	add(impl_->region_refill_bytes, s.refill_bytes);
+	add(impl_->region_refill_failures, s.refill_failures);
+	add(impl_->region_upstream_failures, s.upstream_failures);
+	auto &high_water = impl_->region_chunk_bytes_high_water;
+	uint64_t current = high_water.load(std::memory_order_relaxed);
+	while (current < s.chunk_bytes_high_water &&
+	       !high_water.compare_exchange_weak(current, s.chunk_bytes_high_water, std::memory_order_relaxed)) {
+	}
+}
+
 UmbraBufferAllocatorStats UmbraBufferAllocatorBacking::GetStats() const {
 	UmbraBufferAllocatorStats stats;
 	stats.enabled = true;
@@ -279,7 +345,8 @@ UmbraBufferAllocatorStats UmbraBufferAllocatorBacking::GetStats() const {
 		return stats;
 	}
 	stats.configured_arena_memory = impl_->configured_arena_memory;
-	stats.page_size = static_cast<idx_t>(umbra_allocator::MemoryBuffer::defaultPageSize);
+	stats.page_size = impl_->configured_page_size ? impl_->configured_page_size
+	                                            : static_cast<idx_t>(umbra_allocator::MemoryBuffer::defaultPageSize);
 	const int current_state = impl_->state.load(std::memory_order_acquire);
 	stats.arena_initialized = current_state == 1;
 	if (impl_->buffer) {
@@ -310,6 +377,23 @@ UmbraBufferAllocatorStats UmbraBufferAllocatorBacking::GetStats() const {
 	stats.query_regions_created = impl_->query_regions_created.load(std::memory_order_relaxed);
 	stats.query_regions_retired = impl_->query_regions_retired.load(std::memory_order_relaxed);
 	stats.query_regions_deferred = impl_->query_regions_deferred.load(std::memory_order_relaxed);
+	stats.region_allocation_requests = impl_->region_allocation_requests.load(std::memory_order_relaxed);
+	stats.region_allocation_failures = impl_->region_allocation_failures.load(std::memory_order_relaxed);
+	stats.region_requested_bytes = impl_->region_requested_bytes.load(std::memory_order_relaxed);
+	stats.region_returned_bytes = impl_->region_returned_bytes.load(std::memory_order_relaxed);
+	stats.region_deallocation_requests = impl_->region_deallocation_requests.load(std::memory_order_relaxed);
+	stats.region_deallocated_bytes = impl_->region_deallocated_bytes.load(std::memory_order_relaxed);
+	stats.region_small_allocations = impl_->region_small_allocations.load(std::memory_order_relaxed);
+	stats.region_large_allocations = impl_->region_large_allocations.load(std::memory_order_relaxed);
+	stats.region_local_free_list_hits = impl_->region_local_free_list_hits.load(std::memory_order_relaxed);
+	stats.region_local_range_cache_hits = impl_->region_local_range_cache_hits.load(std::memory_order_relaxed);
+	stats.region_slow_path_allocations = impl_->region_slow_path_allocations.load(std::memory_order_relaxed);
+	stats.region_slow_path_deallocations = impl_->region_slow_path_deallocations.load(std::memory_order_relaxed);
+	stats.region_refills = impl_->region_refills.load(std::memory_order_relaxed);
+	stats.region_refill_bytes = impl_->region_refill_bytes.load(std::memory_order_relaxed);
+	stats.region_refill_failures = impl_->region_refill_failures.load(std::memory_order_relaxed);
+	stats.region_upstream_failures = impl_->region_upstream_failures.load(std::memory_order_relaxed);
+	stats.region_chunk_bytes_high_water = impl_->region_chunk_bytes_high_water.load(std::memory_order_relaxed);
 	return stats;
 }
 
@@ -363,6 +447,8 @@ struct UmbraQueryMemoryHandle::Impl {
 	//! Handle-bound allocator views threaded through query execution.
 	unique_ptr<Allocator> query_allocator;
 	unique_ptr<BufferAllocator> query_buffer_allocator;
+	//! Last region diagnostics flushed to the backing (tracking mode only).
+	umbra_allocator::MemoryRegionStats recorded_region_stats {};
 
 	Impl(StandardBufferManager &manager_p, UmbraBufferAllocatorBacking &backing_p, Allocator &fallback_p,
 	     UmbraQueryMemoryHandle &owner)
@@ -377,12 +463,41 @@ struct UmbraQueryMemoryHandle::Impl {
 		embedded_end = embedded_begin + range.second;
 		auto data = make_uniq<QueryAllocatorData>(owner, fallback);
 		query_allocator = make_uniq<Allocator>(QueryAllocate, QueryFree, QueryReallocate, std::move(data));
+		query_allocator->SetUmbraQueryAllocator(true);
 		query_buffer_allocator = make_uniq<BufferAllocator>(manager, owner);
 		backing->RecordRegionCreated();
 	}
 
+	void FlushRegionStats() noexcept {
+		if (!region || !backing || !backing->IsTrackingEnabled()) {
+			return;
+		}
+		const auto current = region->getStats();
+		auto delta = current;
+		delta.allocation_requests -= recorded_region_stats.allocation_requests;
+		delta.allocation_failures -= recorded_region_stats.allocation_failures;
+		delta.requested_bytes -= recorded_region_stats.requested_bytes;
+		delta.returned_bytes -= recorded_region_stats.returned_bytes;
+		delta.deallocation_requests -= recorded_region_stats.deallocation_requests;
+		delta.deallocated_bytes -= recorded_region_stats.deallocated_bytes;
+		delta.small_allocations -= recorded_region_stats.small_allocations;
+		delta.large_allocations -= recorded_region_stats.large_allocations;
+		delta.local_free_list_hits -= recorded_region_stats.local_free_list_hits;
+		delta.local_range_cache_hits -= recorded_region_stats.local_range_cache_hits;
+		delta.slow_path_allocations -= recorded_region_stats.slow_path_allocations;
+		delta.slow_path_deallocations -= recorded_region_stats.slow_path_deallocations;
+		delta.refills -= recorded_region_stats.refills;
+		delta.refill_bytes -= recorded_region_stats.refill_bytes;
+		delta.refill_failures -= recorded_region_stats.refill_failures;
+		delta.upstream_failures -= recorded_region_stats.upstream_failures;
+		delta.chunk_bytes_high_water = current.chunk_bytes_high_water;
+		backing->RecordRegionStats(delta);
+		recorded_region_stats = current;
+	}
+
 	~Impl() {
 		if (backing) {
+			FlushRegionStats();
 			backing->RecordRegionRetired(false);
 		}
 	}
@@ -452,6 +567,12 @@ Allocator &UmbraQueryMemoryHandle::GetAllocator() {
 
 BufferAllocator &UmbraQueryMemoryHandle::GetBufferAllocator() {
 	return *impl_->query_buffer_allocator;
+}
+
+void UmbraQueryMemoryHandle::FlushStats() noexcept {
+	if (impl_) {
+		impl_->FlushRegionStats();
+	}
 }
 
 UmbraBufferAllocatorStats UmbraQueryMemoryHandle::GetStats() const {

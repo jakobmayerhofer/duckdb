@@ -9,26 +9,32 @@
 
 namespace duckdb {
 
-DictionaryBuffer::DictionaryBuffer(const SelectionVector &sel, idx_t sel_count_p, buffer_ptr<DictionaryEntry> entry_p)
-    : VectorBuffer(VectorType::DICTIONARY_VECTOR, VectorBufferType::DICTIONARY_BUFFER, count_t(sel_count_p)),
+DictionaryBuffer::DictionaryBuffer(const SelectionVector &sel, idx_t sel_count_p, buffer_ptr<DictionaryEntry> entry_p,
+                                   optional_ptr<Allocator> allocator_p)
+    : VectorBuffer(VectorType::DICTIONARY_VECTOR, VectorBufferType::DICTIONARY_BUFFER, count_t(sel_count_p),
+                   allocator_p),
       sel_vector(sel), entry(std::move(entry_p)) {
 }
 DictionaryBuffer::DictionaryBuffer(buffer_ptr<SelectionData> data, idx_t sel_count_p,
-                                   buffer_ptr<DictionaryEntry> entry_p)
-    : VectorBuffer(VectorType::DICTIONARY_VECTOR, VectorBufferType::DICTIONARY_BUFFER, count_t(sel_count_p)),
+                                   buffer_ptr<DictionaryEntry> entry_p, optional_ptr<Allocator> allocator_p)
+    : VectorBuffer(VectorType::DICTIONARY_VECTOR, VectorBufferType::DICTIONARY_BUFFER, count_t(sel_count_p),
+                   allocator_p),
       sel_vector(std::move(data)), entry(std::move(entry_p)) {
 }
-DictionaryBuffer::DictionaryBuffer(const SelectionVector &sel, idx_t sel_count_p)
-    : VectorBuffer(VectorType::DICTIONARY_VECTOR, VectorBufferType::DICTIONARY_BUFFER, count_t(sel_count_p)),
+DictionaryBuffer::DictionaryBuffer(const SelectionVector &sel, idx_t sel_count_p, optional_ptr<Allocator> allocator_p)
+    : VectorBuffer(VectorType::DICTIONARY_VECTOR, VectorBufferType::DICTIONARY_BUFFER, count_t(sel_count_p),
+                   allocator_p),
       sel_vector(sel) {
 }
-DictionaryBuffer::DictionaryBuffer(buffer_ptr<SelectionData> data, idx_t sel_count_p)
-    : VectorBuffer(VectorType::DICTIONARY_VECTOR, VectorBufferType::DICTIONARY_BUFFER, count_t(sel_count_p)),
+DictionaryBuffer::DictionaryBuffer(buffer_ptr<SelectionData> data, idx_t sel_count_p,
+                                   optional_ptr<Allocator> allocator_p)
+    : VectorBuffer(VectorType::DICTIONARY_VECTOR, VectorBufferType::DICTIONARY_BUFFER, count_t(sel_count_p),
+                   allocator_p),
       sel_vector(std::move(data)) {
 }
-DictionaryBuffer::DictionaryBuffer(idx_t count)
-    : VectorBuffer(VectorType::DICTIONARY_VECTOR, VectorBufferType::DICTIONARY_BUFFER, count_t(count)),
-      sel_vector(count) {
+DictionaryBuffer::DictionaryBuffer(idx_t count, optional_ptr<Allocator> allocator_p)
+    : VectorBuffer(VectorType::DICTIONARY_VECTOR, VectorBufferType::DICTIONARY_BUFFER, count_t(count), allocator_p),
+      sel_vector(allocator_p ? SelectionVector(*allocator_p, count) : SelectionVector(count)) {
 }
 
 idx_t DictionaryBuffer::GetDataSize(const LogicalType &type, idx_t count) const {
@@ -57,7 +63,8 @@ void DictionaryBuffer::VerifyInternal(const LogicalType &type, const SelectionVe
 		child.Verify(sel_vector, count);
 	} else {
 		// sel is set - slice the dictionary with the selection vector
-		SelectionVector child_sel(count);
+		auto allocator = GetAllocator();
+		SelectionVector child_sel = allocator ? SelectionVector(*allocator, count) : SelectionVector(count);
 		for (idx_t i = 0; i < count; i++) {
 			child_sel.set_index(i, sel_vector.get_index(sel.get_index(i)));
 		}
@@ -88,7 +95,9 @@ buffer_ptr<VectorBuffer> DictionaryBuffer::SliceWithCache(SelCache &cache, const
 	if (cache_entry != cache.cache.end()) {
 		// cached entry exists: use the cached selection vector with our dictionary entry
 		auto &cached_dict = cache_entry->second->Cast<DictionaryBuffer>();
-		result = make_buffer<DictionaryBuffer>(cached_dict.GetSelVector(), count, entry);
+		auto allocator = GetAllocator();
+		result = make_buffer_with_allocator<DictionaryBuffer>(allocator, cached_dict.GetSelVector(), count, entry,
+		                                                      allocator);
 	} else {
 		// no cached entry - perform the slice and store the result
 		result = Slice(type, sel, count);
@@ -104,20 +113,21 @@ buffer_ptr<VectorBuffer> DictionaryBuffer::SliceInternal(const LogicalType &type
 	}
 	auto count = end - offset;
 	auto &sel_data = GetSelVector().sel_data();
+	auto allocator = GetAllocator();
 	if (!sel_data) {
 		// non-owning sel, we need to create a new selection vector to slice
-		SelectionVector new_sel(count);
+		SelectionVector new_sel = allocator ? SelectionVector(*allocator, count) : SelectionVector(count);
 		for (idx_t i = 0; i < count; i++) {
 			new_sel.set_index(i, sel_vector.get_index(offset + i));
 		}
-		return make_buffer<DictionaryBuffer>(new_sel, count, entry);
+		return make_buffer_with_allocator<DictionaryBuffer>(allocator, new_sel, count, entry, allocator);
 	}
 	if (offset == 0) {
 		// for offset = 0 all we have to do is update the count - so just create a new buffer
-		return make_buffer<DictionaryBuffer>(sel_data, end, entry);
+		return make_buffer_with_allocator<DictionaryBuffer>(allocator, sel_data, end, entry, allocator);
 	}
 	SelectionVector sliced_sel(sel_vector.data() + offset, count);
-	auto result = make_buffer<DictionaryBuffer>(sliced_sel, count, entry);
+	auto result = make_buffer_with_allocator<DictionaryBuffer>(allocator, sliced_sel, count, entry, allocator);
 	result->AddAuxiliaryData(make_uniq<SelectionDataHolder>(sel_data));
 	return result;
 }
@@ -129,7 +139,9 @@ buffer_ptr<VectorBuffer> DictionaryBuffer::SliceInternal(const LogicalType &type
 		throw InternalException("Struct vectors cannot be dictionary vectors");
 	}
 	auto sliced_dictionary = GetSelVector().Slice(sel, count);
-	auto new_buffer = make_buffer<DictionaryBuffer>(std::move(sliced_dictionary), count, entry);
+	auto allocator = GetAllocator();
+	auto new_buffer =
+	    make_buffer_with_allocator<DictionaryBuffer>(allocator, std::move(sliced_dictionary), count, entry, allocator);
 	return new_buffer;
 }
 
@@ -159,7 +171,12 @@ buffer_ptr<VectorBuffer> DictionaryBuffer::FlattenSliceInternal(const LogicalTyp
 	SelectionVector composed;
 	if (input_sel.IsSet()) {
 		// slice the dictionary using the provided selection vector
-		composed.Initialize(count);
+		auto allocator = GetAllocator();
+		if (allocator) {
+			composed.Initialize(*allocator, count);
+		} else {
+			composed.Initialize(count);
+		}
 		for (idx_t i = 0; i < count; i++) {
 			composed.set_index(i, sel_vector.get_index(input_sel.get_index(i)));
 		}
@@ -240,7 +257,9 @@ void DictionaryVector::ApplyValidity(Vector &vector, const ValidityMask &mask) {
 		auto &buffer = vector.BufferMutable().Cast<DictionaryBuffer>();
 		auto &selection = buffer.GetSelVector();
 		if (vector.GetBufferRef().use_count() != 1 || !selection.sel_data() || selection.sel_data().use_count() != 1) {
-			SelectionVector owned_selection(count);
+			auto allocator = vector.GetBufferRef()->GetAllocator();
+			SelectionVector owned_selection =
+			    allocator ? SelectionVector(*allocator, count) : SelectionVector(count);
 			for (idx_t i = 0; i < count; i++) {
 				owned_selection.set_index(i, selection.get_index(i));
 			}
@@ -282,7 +301,10 @@ bool DictionaryBuffer::TrySerialize(Serializer &serializer, const LogicalType &t
 	}
 	auto count = Size();
 	auto dict_count = dictionary_size.GetIndex();
-	SelectionVector new_sel(count), used_sel(count), map_sel(dict_count);
+	auto allocator = GetAllocator();
+	SelectionVector new_sel = allocator ? SelectionVector(*allocator, count) : SelectionVector(count);
+	SelectionVector used_sel = allocator ? SelectionVector(*allocator, count) : SelectionVector(count);
+	SelectionVector map_sel = allocator ? SelectionVector(*allocator, dict_count) : SelectionVector(dict_count);
 
 	// dictionaries may be large (row-group level). A vector may use only a small part.
 	// So, restrict dict to the used_sel subset & remap old_sel into new_sel to the new dict positions

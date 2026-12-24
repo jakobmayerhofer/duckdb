@@ -19,6 +19,7 @@ public:
 	StandardVectorBuffer(AllocatedData allocation, capacity_t capacity, idx_t type_size);
 	explicit StandardVectorBuffer(capacity_t capacity, idx_t type_size);
 	explicit StandardVectorBuffer(data_ptr_t data_ptr_p, count_t count, idx_t type_size);
+	StandardVectorBuffer(data_ptr_t data_ptr_p, count_t count, idx_t type_size, optional_ptr<Allocator> allocator);
 	explicit StandardVectorBuffer(AllocatedData &&data_p, count_t count, idx_t type_size);
 
 public:
@@ -40,7 +41,8 @@ public:
 	void SetVectorType(VectorType vector_type) override;
 
 	optional_ptr<Allocator> GetAllocator() const override {
-		return allocated_data.GetAllocator();
+		auto result = allocated_data.GetAllocator();
+		return result ? result : VectorBuffer::GetAllocator();
 	}
 
 public:

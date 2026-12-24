@@ -107,6 +107,15 @@ public:
 	DUCKDB_API void FreeData(data_ptr_t pointer, idx_t size);
 	DUCKDB_API data_ptr_t ReallocateData(data_ptr_t pointer, idx_t old_size, idx_t new_size);
 
+	//! Whether this allocator is a query-scoped Umbra handle view. Used to route optional
+	//! small-object allocations to the Umbra query memory without changing the normal baseline path.
+	bool IsUmbraQueryAllocator() const noexcept {
+		return is_umbra_query_allocator;
+	}
+	void SetUmbraQueryAllocator(bool value) noexcept {
+		is_umbra_query_allocator = value;
+	}
+
 	AllocatedData Allocate(idx_t size) {
 		return AllocatedData(*this, AllocateData(size), size);
 	}
@@ -144,6 +153,7 @@ private:
 	free_function_ptr_t free_function;
 	reallocate_function_ptr_t reallocate_function;
 	unique_ptr<PrivateAllocatorData> private_data;
+	bool is_umbra_query_allocator = false;
 
 	bool ShouldUseDebugInfo() const {
 		return private_data && private_data->free_type != AllocatorFreeType::DOES_NOT_REQUIRE_FREE &&
